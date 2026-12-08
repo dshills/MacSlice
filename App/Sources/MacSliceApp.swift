@@ -1,0 +1,224 @@
+import AppKit
+import SwiftUI
+import SliceIO
+import SliceRender
+
+@main
+struct MacSliceApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var state = AppState.shared
+    @StateObject private var mcp = MCPController.shared
+
+    var body: some Scene {
+        Window("MacSlice", id: "main") {
+            ContentView()
+                .environmentObject(state)
+                .environmentObject(mcp)
+                .frame(minWidth: 1040, minHeight: 660)
+        }
+        .defaultSize(width: 1480, height: 920)
+        .commands {
+            AppCommands(state: state)
+        }
+
+        Window("MacSlice Help", id: "help") {
+            HelpView()
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+
+        Settings {
+            PreferencesView()
+                .environmentObject(state)
+                .environmentObject(mcp)
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var keyMonitor: Any?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = false
+        MCPController.shared.startIfEnabled()
+        installKeyMonitor()
+        // Give the window a beat to appear so the undo manager and viewport are attached.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            AppState.shared.handleLaunchArguments()
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        AppState.shared.importFiles(urls)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        MCPController.shared.stop()
+    }
+
+    /// Viewport-style shortcuts that must not steal keys from text fields.
+    private func installKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let consumed = MainActor.assumeIsolated { AppDelegate.handleKeyDown(event) }
+            return consumed ? nil : event
+        }
+    }
+
+    /// Returns true when the event was handled and must not be delivered further.
+    @MainActor
+    private static func handleKeyDown(_ event: NSEvent) -> Bool {
+        let state = AppState.shared
+        guard let window = event.window, window === state.mainWindow else { return false }
+        let responder = window.firstResponder
+        if responder is NSText { return false }
+        let inList = responder is NSTableView
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let plain = flags.subtracting([.numericPad, .function, .capsLock, .shift]).isEmpty
+
+        switch event.keyCode {
+        case 51 where plain, 117 where plain: // delete, forward delete
+            guard !state.selection.isEmpty else { return false }
+            state.deleteSelection()
+            return true
+        case 126 where plain && !inList, 125 where plain && !inList: // up / down
+            guard state.mode == .preview, state.layerCount > 0 else { return false }
+            let step = flags.contains(.shift) ? 10 : 1
+            state.stepTopLayer(by: event.keyCode == 126 ? step : -step)
+            return true
+        case 49 where plain: // space
+            guard state.mode == .preview, state.layerCount > 0 else { return false }
+            state.togglePlayback()
+            return true
+        case 53 where plain: // escape
+            if state.isSlicing {
+                state.cancelSlice()
+                return true
+            }
+            if !state.selection.isEmpty {
+                state.selection = []
+                return true
+            }
+            return false
+        case 0 where flags.subtracting([.capsLock]) == .command: // ⌘A
+            guard !state.project.objects.isEmpty else { return false }
+            state.selectAll()
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - Menus
+
+struct AppCommands: Commands {
+    @ObservedObject var state: AppState
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("Import…") { state.presentImportPanel() }
+                .keyboardShortcut("i", modifiers: .command)
+            Button("Open…") { state.presentImportPanel() }
+                .keyboardShortcut("o", modifiers: .command)
+            Menu("Add Shape") {
+                ForEach(Primitives.catalog) { info in
+                    Button {
+                        state.addPrimitive(info)
+                    } label: {
+                        Label(info.name, systemImage: info.symbol)
+                    }
+                }
+            }
+            Divider()
+            Button("Export G-code…") { state.exportGCode() }
+                .keyboardShortcut("e", modifiers: .command)
+                .disabled(!state.canExportGCode)
+            Button(state.selection.isEmpty ? "Export Plate as STL…" : "Export Selection as STL…") { state.exportSTL() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(state.project.objects.isEmpty)
+        }
+
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Button("Duplicate") { state.duplicateSelection() }
+                .keyboardShortcut("d", modifiers: .command)
+                .disabled(state.selection.isEmpty)
+            Button("Delete Selected Objects") { state.deleteSelection() }
+                .keyboardShortcut(.delete, modifiers: .command)
+                .disabled(state.selection.isEmpty)
+            Button("Select All Objects") { state.selectAll() }
+                .keyboardShortcut("a", modifiers: [.command, .option])
+                .disabled(state.project.objects.isEmpty)
+            Button("Deselect All") { state.selection = [] }
+                .disabled(state.selection.isEmpty)
+        }
+
+        CommandGroup(before: .sidebar) {
+            Button("Prepare") { state.mode = .prepare }
+                .keyboardShortcut("1", modifiers: .command)
+            Button("Preview") { state.mode = .preview }
+                .keyboardShortcut("2", modifiers: .command)
+            Divider()
+            Menu("Camera") {
+                Button("Isometric") { state.viewport.setCamera(.isometric) }
+                    .keyboardShortcut("0", modifiers: .command)
+                Button("Top") { state.viewport.setCamera(.top) }
+                    .keyboardShortcut("7", modifiers: .command)
+                Button("Front") { state.viewport.setCamera(.front) }
+                    .keyboardShortcut("8", modifiers: .command)
+                Button("Right") { state.viewport.setCamera(.right) }
+                    .keyboardShortcut("9", modifiers: .command)
+                Button("Back") { state.viewport.setCamera(.back) }
+                Button("Left") { state.viewport.setCamera(.left) }
+                Button("Bottom") { state.viewport.setCamera(.bottom) }
+                Divider()
+                Button("Frame Build Plate") { state.viewport.frameAll(objectsOnly: false) }
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                Button("Frame Objects") { state.viewport.frameAll(objectsOnly: true) }
+                    .keyboardShortcut("f", modifiers: [.command, .option])
+                    .disabled(state.project.objects.isEmpty)
+            }
+            Toggle("Show Overhangs", isOn: $state.showOverhangs)
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+            Toggle("Advanced Settings", isOn: $state.showAdvancedSettings)
+            Divider()
+        }
+        SidebarCommands()
+        InspectorCommands()
+
+        CommandMenu("Slice") {
+            Button("Slice Now") { state.sliceNow() }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(!state.hasPrintableObjects)
+            Button("Cancel Slicing") { state.cancelSlice() }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!state.isSlicing)
+            Toggle("Auto-slice After Changes", isOn: $state.autoSlice)
+            Divider()
+            Button("Arrange All") { state.arrange() }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .disabled(state.project.objects.isEmpty)
+            Button("Lay Flat") { state.layFlat() }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(state.project.objects.isEmpty)
+            Button("Drop to Bed") { state.dropToBed() }
+                .disabled(state.selection.isEmpty)
+            Button("Centre on Bed") { state.centerOnBed() }
+                .disabled(state.selection.isEmpty)
+            Divider()
+            Button("Show All Layers") { state.showAllLayers() }
+                .disabled(state.layerCount == 0)
+        }
+
+        CommandGroup(replacing: .help) {
+            Button("MacSlice Help") { openWindow(id: "help") }
+                .keyboardShortcut("?", modifiers: .command)
+        }
+    }
+}

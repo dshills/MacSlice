@@ -1,0 +1,7 @@
+.build/
+build/
+DerivedData/
+*.xcodeproj
+.DS_Store
+*.gcode
+xcuserdata/

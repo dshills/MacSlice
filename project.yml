@@ -1,0 +1,136 @@
+name: MacSlice
+options:
+  bundleIdPrefix: com.macslice
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+packages:
+  Core:
+    path: Core
+targets:
+  MacSlice:
+    type: application
+    platform: macOS
+    sources:
+      - path: App/Sources
+      - path: App/Resources
+    dependencies:
+      - package: Core
+        product: SliceKit
+      - package: Core
+        product: SliceIO
+      - package: Core
+        product: SliceProfiles
+      - package: Core
+        product: SliceEngine
+      - package: Core
+        product: SliceRender
+      - package: Core
+        product: SliceMCP
+      - target: MacSliceCLI
+        embed: false
+        link: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.macslice.app
+        PRODUCT_NAME: MacSlice
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_PREVIEWS: NO
+        COMBINE_HIDPI_IMAGES: YES
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: MacSlice
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSApplicationCategoryType: public.app-category.graphics-design
+        LSMinimumSystemVersion: "$(MACOSX_DEPLOYMENT_TARGET)"
+        NSHighResolutionCapable: true
+        NSPrincipalClass: NSApplication
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: STL Model
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.standard-tesselated-geometry-format
+          - CFBundleTypeName: Wavefront OBJ Model
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.geometry-definition-format
+          - CFBundleTypeName: 3MF Model
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.macslice.threemf
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.macslice.threemf
+            UTTypeDescription: 3D Manufacturing Format
+            UTTypeConformsTo:
+              - public.data
+              - public.3d-content
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - 3mf
+              public.mime-type:
+                - model/3mf
+    postBuildScripts:
+      - name: Bundle macslice CLI
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          # Note: the tool cannot live in Contents/MacOS — on case-insensitive volumes "macslice"
+          # collides with the app executable "MacSlice".
+          SRC="${BUILT_PRODUCTS_DIR}/macslice"
+          DST_DIR="${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Helpers"
+          if [ -x "$SRC" ]; then
+            mkdir -p "$DST_DIR"
+            cp -f "$SRC" "$DST_DIR/macslice"
+            codesign --force --sign - "$DST_DIR/macslice" 2>/dev/null || true
+          else
+            echo "warning: macslice CLI was not built; MCP stdio config will not work"
+          fi
+  MacSliceCLI:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Core/Sources/macslice
+    dependencies:
+      - package: Core
+        product: SliceKit
+      - package: Core
+        product: SliceIO
+      - package: Core
+        product: SliceProfiles
+      - package: Core
+        product: SliceEngine
+      - package: Core
+        product: SliceMCP
+    settings:
+      base:
+        PRODUCT_NAME: macslice
+        PRODUCT_MODULE_NAME: MacSliceCLI
+        PRODUCT_BUNDLE_IDENTIFIER: com.macslice.cli
+        SKIP_INSTALL: YES
+schemes:
+  MacSlice:
+    build:
+      targets:
+        MacSlice: all
+    run:
+      config: Debug
+    archive:
+      config: Release
