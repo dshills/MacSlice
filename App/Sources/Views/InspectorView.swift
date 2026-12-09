@@ -8,6 +8,8 @@ struct InspectorView: View {
     @State private var category: SettingCategory = .process
     @State private var search = ""
     @State private var collapsed: Set<String> = []
+    /// Slot the Filament tab is editing (0 = the main filament).
+    @State private var filamentSlot = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -65,6 +67,10 @@ struct InspectorView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
+                    CalibrationBanner()
+                    if showsSlotPicker {
+                        slotPicker
+                    }
                     let sections = visibleSections
                     if sections.isEmpty {
                         emptyResults
@@ -81,7 +87,41 @@ struct InspectorView: View {
                     }
                 }
                 .padding(12)
+                .environment(\.filamentSlot, editedSlot)
             }
+        }
+    }
+
+    /// The Filament tab edits one slot at a time; everywhere else `filament.*` means the main filament.
+    private var editedSlot: Int {
+        guard category == .filament, !isSearching else { return 0 }
+        return min(max(0, filamentSlot), state.filamentSlots.count - 1)
+    }
+
+    private var showsSlotPicker: Bool {
+        category == .filament && !isSearching && state.filamentSlots.count > 1
+    }
+
+    private var slotPicker: some View {
+        let slots = state.filamentSlots
+        return HStack(spacing: 8) {
+            Text("Editing")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("Filament slot", selection: Binding(get: { editedSlot }, set: { filamentSlot = $0 })) {
+                ForEach(Array(slots.enumerated()), id: \.offset) { index, filament in
+                    Label {
+                        Text(filament.name)
+                    } icon: {
+                        Image(nsImage: slotBadgeImage(hex: filament.colorHex, number: index + 1))
+                    }
+                    .tag(index)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .help("Choose which filament's settings to edit")
+            Spacer(minLength: 0)
         }
     }
 
@@ -166,20 +206,23 @@ private struct PresetPickers: View {
                     }
                 }
             }
-            presetRow(symbol: "circle.hexagongrid.fill", title: "Filament",
-                      modified: settings.filament != base.filament, category: .filament) {
-                Picker("Filament", selection: filamentBinding) {
-                    if ProfileLibrary.filament(id: settings.filament.id) == nil {
-                        Text(settings.filament.name).tag(settings.filament.id)
+            let slots = settings.filamentSlots
+            ForEach(Array(slots.enumerated()), id: \.offset) { index, filament in
+                filamentRow(slot: index, filament: filament, numbered: slots.count > 1,
+                            modified: index == 0 ? settings.filament != base.filament : state.isFilamentSlotModified(index))
+            }
+            if state.canAddFilamentSlot {
+                HStack(spacing: 8) {
+                    Color.clear.frame(width: 18, height: 1)
+                    Button {
+                        state.addFilamentSlot()
+                    } label: {
+                        Label("Add Filament", systemImage: "plus.circle")
                     }
-                    ForEach(ProfileLibrary.filaments) { filament in
-                        Label {
-                            Text(filament.name)
-                        } icon: {
-                            Image(nsImage: swatchImage(hex: filament.colorHex))
-                        }
-                        .tag(filament.id)
-                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .help("Add another filament for multi-colour or multi-material prints")
+                    Spacer()
                 }
             }
             presetRow(symbol: "slider.horizontal.3", title: "Process",
@@ -205,8 +248,70 @@ private struct PresetPickers: View {
         Binding(get: { state.project.settings.printer.id }, set: { state.selectPrinter(id: $0) })
     }
 
-    private var filamentBinding: Binding<String> {
-        Binding(get: { state.project.settings.filament.id }, set: { state.selectFilament(id: $0) })
+    private func filamentRow(slot: Int, filament: FilamentProfile, numbered: Bool, modified: Bool) -> some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(AppState.slotPalette, id: \.hex) { colour in
+                    Button {
+                        state.setFilamentColor(colour.hex, slot: slot)
+                    } label: {
+                        Label {
+                            Text(colour.name)
+                        } icon: {
+                            Image(nsImage: swatchImage(hex: colour.hex))
+                        }
+                    }
+                }
+            } label: {
+                Image(nsImage: slotBadgeImage(hex: filament.colorHex, number: numbered ? slot + 1 : nil))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .frame(width: 18)
+            .help("Filament colour")
+            .accessibilityLabel(numbered ? "Colour of filament \(slot + 1)" : "Filament colour")
+
+            Picker("Filament", selection: Binding(get: { filament.id }, set: { state.selectFilament(id: $0, slot: slot) })) {
+                if ProfileLibrary.filament(id: filament.id) == nil {
+                    Text(filament.name).tag(filament.id)
+                }
+                ForEach(ProfileLibrary.filaments) { preset in
+                    Label {
+                        Text(preset.name)
+                    } icon: {
+                        Image(nsImage: swatchImage(hex: preset.colorHex))
+                    }
+                    .tag(preset.id)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if modified {
+                Button {
+                    if slot == 0 { state.resetProfile(.filament) } else { state.resetFilamentSlot(slot) }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help("Filament settings differ from the preset. Click to reset them.")
+                .accessibilityLabel("Reset filament settings to the preset")
+            }
+            if slot > 0 {
+                Button {
+                    state.removeFilamentSlot(slot)
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Remove this filament. Objects using it go back to filament 1.")
+                .accessibilityLabel("Remove filament \(slot + 1)")
+            }
+        }
+        .help(numbered ? "Filament \(slot + 1)" : "Filament")
     }
 
     private var processBinding: Binding<String> {

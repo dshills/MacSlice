@@ -13,7 +13,8 @@ private func makeFilament(id: String, name: String, type: String, color: String,
                           nozzle: (Double, Double), bed: (Double, Double),
                           flow: Double, maxVolumetric: Double, cooling: Cooling,
                           minPrintSpeed: Double = 10,
-                          retractOverride: Double? = nil) -> FilamentProfile {
+                          retractOverride: Double? = nil,
+                          pressureAdvance: Double = 0) -> FilamentProfile {
     var f = FilamentProfile(id: id, name: name, type: type)
     f.colorHex = color
     f.diameter = 1.75
@@ -30,7 +31,7 @@ private func makeFilament(id: String, name: String, type: String, color: String,
     f.disableFanFirstLayers = cooling.offLayers
     f.minLayerTime = cooling.minLayerTime
     f.minPrintSpeed = minPrintSpeed
-    f.pressureAdvance = 0
+    f.pressureAdvance = pressureAdvance
     f.retractLengthOverride = retractOverride
     return f
 }
@@ -85,6 +86,18 @@ extension ProfileLibrary {
                          density: 1.20, cost: 40, nozzle: (270, 275), bed: (110, 110),
                          flow: 0.95, maxVolumetric: 10,
                          cooling: Cooling(fan: 15, bridgeFan: 30, offLayers: 3, minLayerTime: 10)),
+            // Prusament, from Prusa's PrusaSlicer profiles for the MK3 family. Flow 0.95 stands in for Prusa's
+            // extrusion multiplier 1.0 combined with `M221 S95`; pressure advance is the Linear Advance 1.5 K value.
+            makeFilament(id: "prusament-pla", name: "Prusament PLA", type: "PLA", color: "#FA6831",
+                         density: 1.24, cost: 27.99, nozzle: (215, 215), bed: (60, 60),
+                         flow: 0.95, maxVolumetric: 15,
+                         cooling: Cooling(fan: 100, bridgeFan: 100, offLayers: 1, minLayerTime: 12),
+                         minPrintSpeed: 15, pressureAdvance: 0.05),
+            makeFilament(id: "prusament-petg", name: "Prusament PETG", type: "PETG", color: "#C8501E",
+                         density: 1.27, cost: 29.99, nozzle: (250, 250), bed: (90, 85),
+                         flow: 0.95, maxVolumetric: 8,
+                         cooling: Cooling(fan: 50, bridgeFan: 50, offLayers: 3, minLayerTime: 15),
+                         minPrintSpeed: 15, retractOverride: 1.0, pressureAdvance: 0.08),
         ]
     }
 }

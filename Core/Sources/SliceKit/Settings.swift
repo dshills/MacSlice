@@ -43,7 +43,8 @@ public enum AdhesionType: String, Codable, CaseIterable, Sendable {
 /// Machine description. Start/end G-code may use placeholders in curly braces:
 /// `{nozzle_temp}`, `{nozzle_temp_first_layer}`, `{bed_temp}`, `{bed_temp_first_layer}`,
 /// `{bed_width}`, `{bed_depth}`, `{max_z}`, `{first_layer_height}`, `{filament_type}`,
-/// `{print_min_x}`, `{print_min_y}`, `{print_max_x}`, `{print_max_y}`, `{layer_count}`, `{print_time}`.
+/// `{print_min_x}`, `{print_min_y}`, `{print_max_x}`, `{print_max_y}`, `{layer_count}`, `{print_time}`,
+/// `{nozzle_diameter}`, `{lift_z}` (top of the print + 1 mm) and `{park_z}` (top of the print + 49 mm), both capped at the build height.
 public struct PrinterProfile: Codable, Identifiable, Hashable, Sendable {
     public var id: String
     public var name: String
@@ -61,6 +62,13 @@ public struct PrinterProfile: Codable, Identifiable, Hashable, Sendable {
     public var maxPrintSpeed: Double = 200
     public var maxTravelSpeed: Double = 300
     public var maxAcceleration: Double = 5000
+    /// Largest instantaneous speed change at a corner (mm/s). Used for the time estimate.
+    public var jerk: Double = 9
+    /// Z-axis limits (mm/s, mm/s²): z-hops are slow on lead-screw machines, which matters for the time estimate.
+    public var maxZSpeed: Double = 12
+    public var maxZAcceleration: Double = 500
+    /// Extruder acceleration for retract and unretract moves (mm/s²).
+    public var maxRetractAcceleration: Double = 5000
     public var retractLength: Double = 0.8
     public var retractSpeed: Double = 40
     public var deretractSpeed: Double = 40
@@ -69,12 +77,48 @@ public struct PrinterProfile: Codable, Identifiable, Hashable, Sendable {
     public var minTravelForRetraction: Double = 1.5
     public var startGCode: String = ""
     public var endGCode: String = ""
+    /// Runs at every filament-slot change. Placeholders: `{tool}` (new slot, 0-based), `{previous_tool}`,
+    /// `{nozzle_temp}` (new filament). Empty = `T{tool}`. Use `M600` for a manual filament swap on a
+    /// single-extruder printer.
+    public var toolChangeGCode: String = ""
     public var notes: String = ""
 
     public init(id: String, name: String, vendor: String) {
         self.id = id
         self.name = name
         self.vendor = vendor
+    }
+}
+
+/// Parameter swept over Z by a calibration print.
+public enum CalibrationMode: String, Codable, CaseIterable, Sendable {
+    case none
+    /// Nozzle temperature (°C) per band.
+    case temperatureTower
+    /// Pressure / linear advance per band.
+    case pressureAdvanceTower
+    /// Retraction length (mm) per band.
+    case retractionTower
+    /// Volumetric flow (mm³/s) per band: print speed rises until the hotend cannot keep up.
+    case flowTower
+
+    public var displayName: String {
+        switch self {
+        case .none: return "Off"
+        case .temperatureTower: return "Temperature tower"
+        case .pressureAdvanceTower: return "Pressure advance tower"
+        case .retractionTower: return "Retraction tower"
+        case .flowTower: return "Max flow tower"
+        }
+    }
+}
+
+public extension ProcessProfile {
+    /// Value of the swept calibration parameter at height `z` (mm), or nil when calibration is off.
+    func calibrationValue(atZ z: Double) -> Double? {
+        guard calibration != .none else { return nil }
+        let band = Swift.max(0, Int((z - 1e-6) / Swift.max(0.5, calibrationBandHeight)))
+        return calibrationStart + Double(band) * calibrationStep
     }
 }
 
@@ -200,6 +244,45 @@ public struct ProcessProfile: Codable, Identifiable, Hashable, Sendable {
     /// Skip retraction for travel moves that stay inside the same infill region.
     public var retractOnlyWhenCrossingWalls: Bool = true
 
+    // Thin features
+    /// Print walls thinner than two line widths as a single variable-width line instead of dropping them.
+    public var thinWalls: Bool = true
+    /// Fill the slivers left between walls (and between walls and infill) with variable-width lines.
+    public var gapFill: Bool = true
+    public var gapFillSpeed: Double = 40
+
+    // Raft
+    /// Number of raft layers under the print; 0 = no raft.
+    public var raftLayers: Int = 0
+    /// How far the raft extends beyond the first layer (mm).
+    public var raftMargin: Double = 3
+    /// Air gap between the raft and the print so it peels off (mm).
+    public var raftGap: Double = 0.2
+
+    // G-code
+    /// Replace runs of short segments with G2/G3 arcs.
+    public var arcFitting: Bool = false
+    /// Largest deviation an arc may have from the original path (mm).
+    public var arcTolerance: Double = 0.05
+
+    // Multi-material
+    /// Print a purge tower when the print uses more than one filament slot.
+    public var wipeTower: Bool = true
+    /// Front-left corner of the tower on the bed (mm).
+    public var wipeTowerX: Double = 170
+    public var wipeTowerY: Double = 140
+    public var wipeTowerWidth: Double = 40
+    /// Filament purged after each change (mm³).
+    public var purgeVolume: Double = 140
+
+    // Calibration
+    /// When not `.none`, one parameter changes by `calibrationStep` every `calibrationBandHeight` mm of Z,
+    /// starting at `calibrationStart`.
+    public var calibration: CalibrationMode = .none
+    public var calibrationStart: Double = 0
+    public var calibrationStep: Double = 0
+    public var calibrationBandHeight: Double = 5
+
     public init(id: String, name: String) {
         self.id = id
         self.name = name
@@ -211,13 +294,24 @@ public struct ProcessProfile: Codable, Identifiable, Hashable, Sendable {
 /// Everything the engine needs to slice: one printer, one filament, one process profile.
 public struct PrintSettings: Codable, Hashable, Sendable {
     public var printer: PrinterProfile
+    /// Filament in slot 0.
     public var filament: FilamentProfile
     public var process: ProcessProfile
+    /// Filaments in slots 1, 2, … for multi-material prints. Empty for single-material.
+    public var extraFilaments: [FilamentProfile] = []
 
     public init(printer: PrinterProfile, filament: FilamentProfile, process: ProcessProfile) {
         self.printer = printer
         self.filament = filament
         self.process = process
+    }
+
+    /// All filament slots; index = `SceneObject.extruder`.
+    public var filamentSlots: [FilamentProfile] { [filament] + extraFilaments }
+
+    /// Filament for a slot; out-of-range slots fall back to slot 0.
+    public func filament(slot: Int) -> FilamentProfile {
+        slot >= 1 && slot <= extraFilaments.count ? extraFilaments[slot - 1] : filament
     }
 
     // Resolved extrusion widths (mm).
@@ -235,5 +329,36 @@ public struct PrintSettings: Codable, Hashable, Sendable {
     }
     public var resolvedRetractLength: Double {
         filament.retractLengthOverride ?? printer.retractLength
+    }
+}
+
+// MARK: - Forward-compatible decoding
+
+public extension PrintSettings {
+    /// Decodes settings saved by any version of the app: fields the saved data lacks (because they were
+    /// added later) take their value from `defaults` instead of making the whole decode fail.
+    static func decodeLenient(_ data: Data, defaults: PrintSettings) -> PrintSettings? {
+        LenientCoding.decode(PrintSettings.self, from: data, defaults: defaults)
+    }
+}
+
+public enum LenientCoding {
+    /// Overlays `data` (a JSON object) on the JSON form of `defaults`, key by key and recursively, then decodes.
+    public static func decode<T: Codable>(_ type: T.Type, from data: Data, defaults: T) -> T? {
+        guard let saved = try? JSONSerialization.jsonObject(with: data),
+              let base = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) else { return nil }
+        let merged = merge(base: base, overlay: saved)
+        guard JSONSerialization.isValidJSONObject(merged),
+              let out = try? JSONSerialization.data(withJSONObject: merged) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: out)
+    }
+
+    static func merge(base: Any, overlay: Any) -> Any {
+        guard let b = base as? [String: Any], let o = overlay as? [String: Any] else { return overlay }
+        var out = b
+        for (k, v) in o {
+            if let existing = b[k] { out[k] = merge(base: existing, overlay: v) } else { out[k] = v }
+        }
+        return out
     }
 }

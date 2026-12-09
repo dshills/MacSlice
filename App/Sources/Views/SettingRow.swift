@@ -2,9 +2,22 @@ import SwiftUI
 import SliceKit
 import SliceProfiles
 
+/// Which filament slot `filament.*` settings read and write (0 = the main filament).
+private struct FilamentSlotKey: EnvironmentKey {
+    static let defaultValue = 0
+}
+
+extension EnvironmentValues {
+    var filamentSlot: Int {
+        get { self[FilamentSlotKey.self] }
+        set { self[FilamentSlotKey.self] = newValue }
+    }
+}
+
 /// One setting: label, control chosen by `SettingKind`, help, modified marker and inline validation.
 struct SettingRow: View {
     @EnvironmentObject private var state: AppState
+    @Environment(\.filamentSlot) private var filamentSlot
     let descriptor: SettingDescriptor
 
     @State private var errorText: String?
@@ -12,8 +25,8 @@ struct SettingRow: View {
     @State private var showEditor = false
 
     var body: some View {
-        let value = state.settingValue(descriptor.key)
-        let modified = state.isModified(descriptor.key)
+        let value = state.settingValue(descriptor.key, filamentSlot: filamentSlot)
+        let modified = state.isModified(descriptor.key, filamentSlot: filamentSlot)
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 labelView(modified: modified)
@@ -22,7 +35,7 @@ struct SettingRow: View {
                 if modified {
                     Button {
                         errorText = nil
-                        state.resetSetting(descriptor.key)
+                        state.resetSetting(descriptor.key, filamentSlot: filamentSlot)
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
                             .font(.caption.weight(.semibold))
@@ -212,7 +225,7 @@ struct SettingRow: View {
     @discardableResult
     private func apply(_ value: SettingValue) -> Bool {
         do {
-            try state.setSetting(descriptor.key, to: value)
+            try state.setSetting(descriptor.key, to: value, filamentSlot: filamentSlot)
             if errorText != nil { errorText = nil }
             return true
         } catch {

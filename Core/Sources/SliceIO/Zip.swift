@@ -98,3 +98,203 @@ struct ZipArchive {
         data.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: off, as: UInt32.self)) }
     }
 }
+
+// MARK: - Writer
+
+/// Minimal ZIP writer: stored or deflate entries, CRC-32, central directory. No ZIP64, no encryption.
+/// Output is deterministic (fixed timestamps), so identical input gives identical bytes.
+struct ZipWriter {
+    private struct Record {
+        let name: [UInt8]
+        let method: UInt16
+        let crc: UInt32
+        let compressedSize: Int
+        let uncompressedSize: Int
+        let offset: Int
+    }
+
+    private var out = Data()
+    private var records: [Record] = []
+
+    /// DOS date/time for 1980-01-01 00:00 — the earliest value the format can express.
+    private static let dosTime: UInt16 = 0
+    private static let dosDate: UInt16 = 0x0021
+
+    init(capacity: Int = 0) {
+        if capacity > 0 { out.reserveCapacity(capacity) }
+    }
+
+    /// Adds one file. With `compress` the payload is deflated unless that would make it larger.
+    mutating func add(name: String, data: Data, compress: Bool = true) throws {
+        try data.withUnsafeBytes { try add(name: name, raw: $0, compress: compress) }
+    }
+
+    /// Adds one file from a byte array without copying it into a `Data` first.
+    mutating func add(name: String, bytes: [UInt8], compress: Bool = true) throws {
+        try bytes.withUnsafeBytes { try add(name: name, raw: $0, compress: compress) }
+    }
+
+    private mutating func add(name: String, raw bytes: UnsafeRawBufferPointer, compress: Bool) throws {
+        let nameBytes = Array(name.utf8)
+        let count = bytes.count
+        guard count < 0xFFFF_FFFF, nameBytes.count <= 0xFFFF, records.count < 0xFFFE else {
+            throw MeshIOError.parse("\(name) is too large for a ZIP archive")
+        }
+        let crc = CRC32.checksum(bytes)
+        var method: UInt16 = 0
+        var payload: Data? = nil
+        if compress, count > 64, let packed = ZipWriter.deflate(bytes), packed.count < count {
+            method = 8
+            payload = packed
+        }
+        let compressedSize = payload?.count ?? count
+        let offset = out.count
+        guard offset + compressedSize + nameBytes.count + 30 < 0xFFFF_FFFF else {
+            throw MeshIOError.parse("the archive would exceed the 4 GB ZIP limit")
+        }
+        // Bit 11: the file name is UTF-8.
+        let flags: UInt16 = nameBytes.contains { $0 >= 0x80 } ? 0x0800 : 0
+
+        var header = [UInt8]()
+        header.reserveCapacity(30 + nameBytes.count)
+        ZipWriter.put32(&header, 0x0403_4b50)
+        ZipWriter.put16(&header, 20)
+        ZipWriter.put16(&header, flags)
+        ZipWriter.put16(&header, method)
+        ZipWriter.put16(&header, ZipWriter.dosTime)
+        ZipWriter.put16(&header, ZipWriter.dosDate)
+        ZipWriter.put32(&header, crc)
+        ZipWriter.put32(&header, UInt32(compressedSize))
+        ZipWriter.put32(&header, UInt32(count))
+        ZipWriter.put16(&header, UInt16(nameBytes.count))
+        ZipWriter.put16(&header, 0)
+        header.append(contentsOf: nameBytes)
+        out.append(contentsOf: header)
+        if let payload {
+            out.append(payload)
+        } else if count > 0 {
+            out.append(bytes.bindMemory(to: UInt8.self).baseAddress!, count: count)
+        }
+        records.append(Record(name: nameBytes, method: method, crc: crc, compressedSize: compressedSize,
+                              uncompressedSize: count, offset: offset))
+    }
+
+    /// Writes the central directory and returns the finished archive. The writer is empty afterwards.
+    mutating func finish() -> Data {
+        let directoryOffset = out.count
+        var dir = [UInt8]()
+        for r in records {
+            ZipWriter.put32(&dir, 0x0201_4b50)
+            ZipWriter.put16(&dir, 20)          // version made by (2.0, MS-DOS attributes)
+            ZipWriter.put16(&dir, 20)          // version needed
+            ZipWriter.put16(&dir, r.name.contains { $0 >= 0x80 } ? 0x0800 : 0)
+            ZipWriter.put16(&dir, r.method)
+            ZipWriter.put16(&dir, ZipWriter.dosTime)
+            ZipWriter.put16(&dir, ZipWriter.dosDate)
+            ZipWriter.put32(&dir, r.crc)
+            ZipWriter.put32(&dir, UInt32(r.compressedSize))
+            ZipWriter.put32(&dir, UInt32(r.uncompressedSize))
+            ZipWriter.put16(&dir, UInt16(r.name.count))
+            ZipWriter.put16(&dir, 0)           // extra length
+            ZipWriter.put16(&dir, 0)           // comment length
+            ZipWriter.put16(&dir, 0)           // disk number
+            ZipWriter.put16(&dir, 0)           // internal attributes
+            ZipWriter.put32(&dir, 0)           // external attributes
+            ZipWriter.put32(&dir, UInt32(r.offset))
+            dir.append(contentsOf: r.name)
+        }
+        let directorySize = dir.count
+        ZipWriter.put32(&dir, 0x0605_4b50)
+        ZipWriter.put16(&dir, 0)
+        ZipWriter.put16(&dir, 0)
+        ZipWriter.put16(&dir, UInt16(records.count))
+        ZipWriter.put16(&dir, UInt16(records.count))
+        ZipWriter.put32(&dir, UInt32(directorySize))
+        ZipWriter.put32(&dir, UInt32(directoryOffset))
+        ZipWriter.put16(&dir, 0)
+        out.append(contentsOf: dir)
+        let archive = out
+        out = Data()
+        records = []
+        return archive
+    }
+
+    /// Raw deflate stream (what ZIP method 8 stores). Returns nil when the data does not shrink.
+    private static func deflate(_ src: UnsafeRawBufferPointer) -> Data? {
+        let count = src.count
+        guard count > 0, let base = src.bindMemory(to: UInt8.self).baseAddress else { return nil }
+        // Anything that needs more room than the input is not worth compressing.
+        let capacity = count
+        let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+        let written = compression_encode_buffer(dst, capacity, base, count, nil, COMPRESSION_ZLIB)
+        guard written > 0 else {
+            dst.deallocate()
+            return nil
+        }
+        return Data(bytesNoCopy: dst, count: written, deallocator: .custom { p, _ in
+            p.assumingMemoryBound(to: UInt8.self).deallocate()
+        })
+    }
+
+    @inline(__always)
+    private static func put16(_ a: inout [UInt8], _ v: UInt16) {
+        a.append(UInt8(truncatingIfNeeded: v))
+        a.append(UInt8(truncatingIfNeeded: v >> 8))
+    }
+
+    @inline(__always)
+    private static func put32(_ a: inout [UInt8], _ v: UInt32) {
+        a.append(UInt8(truncatingIfNeeded: v))
+        a.append(UInt8(truncatingIfNeeded: v >> 8))
+        a.append(UInt8(truncatingIfNeeded: v >> 16))
+        a.append(UInt8(truncatingIfNeeded: v >> 24))
+    }
+}
+
+/// CRC-32 (IEEE 802.3, the ZIP polynomial), slicing-by-8.
+enum CRC32 {
+    /// Eight 256-entry tables, flattened.
+    private static let table: [UInt32] = {
+        var t = [UInt32](repeating: 0, count: 8 * 256)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 { c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1) }
+            t[i] = c
+        }
+        for i in 0..<256 {
+            var c = t[i]
+            for k in 1..<8 {
+                c = t[Int(c & 0xFF)] ^ (c >> 8)
+                t[k * 256 + i] = c
+            }
+        }
+        return t
+    }()
+
+    static func checksum(_ data: Data) -> UInt32 {
+        data.withUnsafeBytes { checksum($0) }
+    }
+
+    static func checksum(_ raw: UnsafeRawBufferPointer) -> UInt32 {
+        let n = raw.count
+        guard n > 0 else { return 0 }
+        return table.withUnsafeBufferPointer { t -> UInt32 in
+            var crc: UInt32 = 0xFFFF_FFFF
+            var i = 0
+            while i + 8 <= n {
+                let lo = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: UInt32.self)) ^ crc
+                let hi = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: i + 4, as: UInt32.self))
+                crc = t[7 * 256 + Int(lo & 0xFF)] ^ t[6 * 256 + Int((lo >> 8) & 0xFF)]
+                    ^ t[5 * 256 + Int((lo >> 16) & 0xFF)] ^ t[4 * 256 + Int(lo >> 24)]
+                    ^ t[3 * 256 + Int(hi & 0xFF)] ^ t[2 * 256 + Int((hi >> 8) & 0xFF)]
+                    ^ t[1 * 256 + Int((hi >> 16) & 0xFF)] ^ t[Int(hi >> 24)]
+                i += 8
+            }
+            while i < n {
+                crc = t[Int((crc ^ UInt32(raw[i])) & 0xFF)] ^ (crc >> 8)
+                i += 1
+            }
+            return crc ^ 0xFFFF_FFFF
+        }
+    }
+}

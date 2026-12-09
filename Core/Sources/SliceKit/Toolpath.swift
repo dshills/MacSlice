@@ -19,6 +19,11 @@ public enum FeatureType: UInt8, CaseIterable, Codable, Sendable {
     case retract
     /// In-place filament recovery (positive `e`).
     case unretract
+    // Added later; kept at the end so raw values of the cases above never change.
+    /// Variable-width single lines that fill thin walls and the slivers between walls.
+    case gapFill
+    /// Purge / prime tower printed at tool changes.
+    case wipeTower
 
     public var isExtrusion: Bool {
         switch self {
@@ -43,6 +48,8 @@ public enum FeatureType: UInt8, CaseIterable, Codable, Sendable {
         case .travel: return "Travel"
         case .retract: return "Retraction"
         case .unretract: return "Unretraction"
+        case .gapFill: return "Gap fill"
+        case .wipeTower: return "Wipe tower"
         }
     }
 
@@ -63,6 +70,8 @@ public enum FeatureType: UInt8, CaseIterable, Codable, Sendable {
         case .travel: return "Travel"
         case .retract: return "Retract"
         case .unretract: return "Unretract"
+        case .gapFill: return "Gap infill"
+        case .wipeTower: return "Prime tower"
         }
     }
 }
@@ -86,9 +95,12 @@ public struct ToolMove: Sendable {
     public var fan: UInt8
     /// Estimated seconds this move takes.
     public var duration: Float
+    /// 0-based filament slot (extruder / tool) that performs this move.
+    public var tool: UInt8
 
     public init(x: Float, y: Float, z: Float, e: Float, feedrate: Float, width: Float, height: Float,
-                feature: FeatureType, fan: UInt8 = 0, duration: Float = 0) {
+                feature: FeatureType, fan: UInt8 = 0, duration: Float = 0, tool: UInt8 = 0) {
+        self.tool = tool
         self.x = x
         self.y = y
         self.z = z
@@ -152,6 +164,11 @@ public struct PrintStats: Sendable {
     /// Printed extent on the bed (mm).
     public var printMin: Vec2 = .zero
     public var printMax: Vec2 = .zero
+    /// Filament used per slot, mm (index = slot). One entry for single-material prints.
+    public var filamentLengthByTool: [Double] = []
+    /// grams per slot.
+    public var filamentWeightByTool: [Double] = []
+    public var toolChangeCount: Int = 0
 
     public init() {}
 

@@ -7,7 +7,7 @@ import SliceEngine
 
 enum ToolCatalog {
     static func all() -> [MCPTool] {
-        projectTools() + presetTools() + settingTools() + objectTools() + sliceTools()
+        projectTools() + presetTools() + settingTools() + objectTools() + sliceTools() + advancedTools()
     }
 
     static func projectSummary(_ server: MCPServer) async -> [String: Any] {
@@ -21,7 +21,10 @@ enum ToolCatalog {
             "bed_mm": ["width": JSON.round(p.bedWidth), "depth": JSON.round(p.bedDepth), "max_height": JSON.round(p.maxHeight)],
             "object_count": model.objects.count,
             "objects": Describe.objects(model),
+            "filament_slots": Describe.filamentSlots(model),
         ]
+        let tallest = model.objects.filter { $0.role.isPrinted }.map { Double($0.worldBounds().max.z) }.max() ?? 0
+        if let cal = Describe.calibration(model.settings.process, height: tallest) { out["calibration"] = cal }
         if let last {
             var s = Describe.stats(last, detailed: false)
             s["is_current"] = true
@@ -42,7 +45,7 @@ enum ToolCatalog {
     private static func projectTools() -> [MCPTool] {
         [
             MCPTool("get_project", title: "Get project",
-                    description: "Returns the current MacSlice project: every object on the bed (id, name, size, position, rotation, scale, whether it fits the build volume), the active printer, filament and process presets, the bed size, and headline statistics of the current slice if one is up to date. Call this first to orient yourself.",
+                    description: "Returns the current MacSlice project: every object on the bed (id, name, role, filament_slot, per-object overrides, size, position, rotation, scale, whether it fits the build volume), the active printer, filament and process presets, the filament slots of a multi-material print, the calibration sweep if one is set up, the bed size, and headline statistics of the current slice if one is up to date. Call this first to orient yourself.",
                     readOnly: true) { server, _ in
                 .json(await projectSummary(server))
             },
@@ -55,7 +58,7 @@ enum ToolCatalog {
         let kinds = ["printer", "filament", "process"]
         return [
             MCPTool("list_presets", title: "List presets",
-                    description: "Lists the built-in presets. kind=printer lists machines (bed size, nozzle, firmware flavor), kind=filament lists materials (temperatures, flow limit), kind=process lists print-quality presets (layer height, walls, infill). Omit kind to list all three. The active preset of each kind is marked with active=true.",
+                    description: "Lists the built-in presets. kind=printer lists machines (bed size, nozzle, firmware flavor), kind=filament lists materials (temperatures, flow limit), kind=process lists print-quality presets (layer height, walls, infill). Omit kind to list all three. The active preset of each kind is marked with active=true; filaments also carry slots, the 1-based filament slots that hold them, and the loaded slots are returned under filament_slots.",
                     schema: Schema.object(["kind": Schema.string("Which preset family to list. Omit for all.", enum: kinds)]),
                     readOnly: true) { server, args in
                 let kind = args.string("kind")
@@ -70,8 +73,16 @@ enum ToolCatalog {
                     }
                 }
                 if kind == nil || kind == "filament" {
+                    let loaded = s.filamentSlots
                     out["filaments"] = ProfileLibrary.filaments.map { f -> [String: Any] in
-                        var d = Describe.filament(f); d["active"] = f.id == s.filament.id; return d
+                        var d = Describe.filament(f)
+                        d["active"] = f.id == s.filament.id
+                        let slots = loaded.indices.filter { loaded[$0].id == f.id }.map { $0 + 1 }
+                        if !slots.isEmpty { d["slots"] = slots }
+                        return d
+                    }
+                    out["filament_slots"] = loaded.enumerated().map { i, f -> [String: Any] in
+                        ["slot": i + 1, "id": f.id, "name": f.name, "type": f.type, "color": f.colorHex]
                     }
                 }
                 if kind == nil || kind == "process" {
@@ -83,14 +94,18 @@ enum ToolCatalog {
             },
 
             MCPTool("select_preset", title: "Select preset",
-                    description: "Makes a built-in preset active, replacing ALL settings of that kind (printer, filament or process) with the preset's values — any manual tweaks of that kind are lost. Use list_presets to find ids. Invalidates the current slice.",
+                    description: "Makes a built-in preset active, replacing ALL settings of that kind (printer, filament or process) with the preset's values — any manual tweaks of that kind are lost. Use list_presets to find ids. For kind=filament, slot picks the 1-based filament slot to load (default 1, the main filament; the next free number adds a slot). Invalidates the current slice.",
                     schema: Schema.object([
                         "kind": Schema.string("Preset family.", enum: kinds),
                         "id": Schema.string("Preset id from list_presets (the preset name is also accepted)."),
+                        "slot": Schema.integer("kind=filament only: 1-based filament slot to load the preset into.", min: 1, max: 16, default: 1),
                     ], required: ["kind", "id"]),
                     idempotent: true) { server, args in
                 let kind = try args.requireString("kind")
                 let ref = try args.requireString("id")
+                let slot = try args.int("slot") ?? 1
+                if slot != 1 && kind != "filament" { throw ToolError("slot only applies to kind=filament.") }
+                guard (1...16).contains(slot) else { throw ToolError("slot must be between 1 and 16.") }
                 func pick<T>(_ items: [T], id: (T) -> String, name: (T) -> String) throws -> T {
                     if let m = items.first(where: { id($0) == ref })
                         ?? items.first(where: { id($0).caseInsensitiveCompare(ref) == .orderedSame })
@@ -116,8 +131,19 @@ enum ToolCatalog {
                 case "filament":
                     let f = try pick(ProfileLibrary.filaments, id: \.id, name: \.name)
                     box = try await server.host.update { model in
-                        model.settings.filament = f
-                        return JSONBox(["selected": Describe.filament(f)])
+                        let count = model.settings.filamentSlots.count
+                        guard slot <= count + 1 else {
+                            throw ToolError("slot \(slot) does not exist: the project has \(count) filament slot(s); use slot \(count + 1) to add one.")
+                        }
+                        if slot == 1 {
+                            model.settings.filament = f
+                        } else if slot <= count {
+                            model.settings.extraFilaments[slot - 2] = f
+                        } else {
+                            model.settings.extraFilaments.append(f)
+                        }
+                        return JSONBox(["selected": Describe.filament(f), "slot": slot,
+                                        "filament_slots": Describe.filamentSlots(model)])
                     }
                 case "process":
                     let p = try pick(ProfileLibrary.processes, id: \.id, name: \.name)
@@ -185,15 +211,22 @@ enum ToolCatalog {
             },
 
             MCPTool("get_settings", title: "Get setting values",
-                    description: "Returns current values for the given setting keys (e.g. [\"process.layerHeight\", \"filament.nozzleTemp\"]). Omit keys to get every setting as a compact key → value map.",
-                    schema: Schema.object(["keys": Schema.stringArray("Dotted setting keys. Omit for all settings.")]),
+                    description: "Returns current values for the given setting keys (e.g. [\"process.layerHeight\", \"filament.nozzleTemp\"]). Omit keys to get every setting as a compact key → value map. filament_slot (1-based) reads filament.* keys from that slot of a multi-material print instead of the main filament.",
+                    schema: Schema.object([
+                        "keys": Schema.stringArray("Dotted setting keys. Omit for all settings."),
+                        "filament_slot": Schema.integer("1-based filament slot that filament.* keys are read from.", min: 1, max: 16, default: 1),
+                    ]),
                     readOnly: true) { server, args in
                 let settings = await server.host.model().settings
                 let keys = try args.strings("keys") ?? SettingsSchema.all.map(\.key)
+                let slot = try args.int("filament_slot") ?? 1
+                guard slot >= 1, slot <= settings.filamentSlots.count else {
+                    throw ToolError("filament_slot must be between 1 and \(settings.filamentSlots.count).")
+                }
                 var values: [String: Any] = [:]
                 var unknown: [String] = []
                 for key in keys {
-                    if let v = SettingsSchema.value(for: key, in: settings) {
+                    if let v = SettingsSchema.value(for: key, in: settings, filamentSlot: slot - 1) {
                         values[key] = Describe.settingValue(v)
                     } else {
                         unknown.append(key)
@@ -208,13 +241,14 @@ enum ToolCatalog {
             },
 
             MCPTool("set_settings", title: "Change settings",
-                    description: "Changes one or more settings. values maps dotted keys to new values, e.g. {\"process.layerHeight\": 0.16, \"process.supportEnabled\": true, \"process.infillPattern\": \"gyroid\"}. Each key is validated independently (type, range, allowed choices): valid ones are applied and returned under applied, invalid ones are listed under rejected with the reason. Invalidates the current slice.",
+                    description: "Changes one or more settings. values maps dotted keys to new values, e.g. {\"process.layerHeight\": 0.16, \"process.supportEnabled\": true, \"process.infillPattern\": \"gyroid\"}. Each key is validated independently (type, range, allowed choices): valid ones are applied and returned under applied, invalid ones are listed under rejected with the reason. filament_slot (1-based) writes filament.* keys to that slot of a multi-material print instead of the main filament. Invalidates the current slice.",
                     schema: Schema.object([
                         "values": [
                             "type": "object",
                             "description": "Map of setting key → new value (number, integer, boolean or string depending on the setting).",
                             "additionalProperties": true,
                         ] as [String: Any],
+                        "filament_slot": Schema.integer("1-based filament slot that filament.* keys are written to.", min: 1, max: 16, default: 1),
                     ], required: ["values"]),
                     idempotent: true) { server, args in
                 guard let values = try args.object("values"), !values.isEmpty else {
@@ -222,6 +256,10 @@ enum ToolCatalog {
                 }
                 // Validate against a scratch copy first so a fully rejected call leaves the document untouched.
                 var scratch = await server.host.model().settings
+                let slot = try args.int("filament_slot") ?? 1
+                guard slot >= 1, slot <= scratch.filamentSlots.count else {
+                    throw ToolError("filament_slot must be between 1 and \(scratch.filamentSlots.count); add slots with set_filament_slots.")
+                }
                 var accepted: [(String, SettingValue)] = []
                 var rejected: [String: Any] = [:]
                 for key in values.keys.sorted() {
@@ -236,7 +274,7 @@ enum ToolCatalog {
                     }
                     do {
                         let v = try Describe.coerce(raw, for: d)
-                        try SettingsSchema.set(key, to: v, in: &scratch)
+                        try SettingsSchema.set(key, to: v, in: &scratch, filamentSlot: slot - 1)
                         accepted.append((key, v))
                     } catch let e as ToolError {
                         rejected[key] = "Invalid value: \(e.message)."
@@ -250,8 +288,8 @@ enum ToolCatalog {
                     let box = try await server.host.update { model -> JSONBox in
                         var done: [String: Any] = [:]
                         for (key, value) in toApply {
-                            try SettingsSchema.set(key, to: value, in: &model.settings)
-                            done[key] = SettingsSchema.value(for: key, in: model.settings).map(Describe.settingValue)
+                            try SettingsSchema.set(key, to: value, in: &model.settings, filamentSlot: slot - 1)
+                            done[key] = SettingsSchema.value(for: key, in: model.settings, filamentSlot: slot - 1).map(Describe.settingValue)
                                 ?? Describe.settingValue(value)
                         }
                         return JSONBox(done)
@@ -312,12 +350,13 @@ enum ToolCatalog {
             },
 
             MCPTool("add_primitive", title: "Add built-in shape",
-                    description: "Adds a built-in shape or test part to the bed (ids from list_primitives, e.g. cube, cylinder, sphere, calibration-cube). Optionally resize it: size_mm scales uniformly so the longest side equals that length; dimensions_mm [x, y, z] sets the exact bounding box (non-uniform).",
+                    description: "Adds a built-in shape or test part to the bed (ids from list_primitives, e.g. cube, cylinder, sphere, calibration-cube). Optionally resize it: size_mm scales uniformly so the longest side equals that length; dimensions_mm [x, y, z] sets the exact bounding box (non-uniform). role makes it a helper volume instead of a printed part: modifier (changes infill inside it), support_blocker or support_enforcer — move it over the model with transform_object (drop_to_bed=false to keep its height) and configure it with set_object_properties.",
                     schema: Schema.object([
                         "shape": Schema.string("Primitive id from list_primitives."),
                         "size_mm": Schema.number("Uniform scale so the longest side has this length in mm.", min: 0.1, max: 2000),
                         "dimensions_mm": Schema.numberArray("Exact bounding-box size [x, y, z] in mm (overrides size_mm).", min: 3, max: 3),
                         "name": Schema.string("Optional display name."),
+                        "role": Schema.string("What the shape is for (default model).", enum: Describe.roleNames),
                     ], required: ["shape"])) { server, args in
                 let shape = try args.requireString("shape")
                 guard let info = Primitives.catalog.first(where: { $0.id == shape })
@@ -329,8 +368,14 @@ enum ToolCatalog {
                 let dims = try args.numbers("dimensions_mm", counts: [3])
                 if let size, size <= 0 { throw ToolError("size_mm must be positive.") }
                 if let dims, dims.contains(where: { $0 <= 0 }) { throw ToolError("dimensions_mm values must be positive.") }
+                let role: ObjectRole = try args.string("role").map { raw in
+                    guard let r = Describe.role(named: raw) else {
+                        throw ToolError("role must be one of: \(Describe.roleNames.joined(separator: ", ")).")
+                    }
+                    return r
+                } ?? .model
                 let mesh = info.make()
-                let name = args.string("name") ?? info.name
+                let name = args.string("name") ?? (role == .model ? info.name : "\(role.displayName) (\(info.name))")
                 let box = try await server.host.update { model -> JSONBox in
                     let id = model.addMesh(mesh, name: name)
                     guard let idx = model.index(of: id) else { throw ToolError("The shape could not be added.") }
@@ -345,6 +390,7 @@ enum ToolCatalog {
                         if longest > 1e-6 { model.objects[idx].scale = Vec3(repeating: Float(size) / longest) }
                     }
                     model.objects[idx].dropToBed()
+                    model.objects[idx].role = role
                     return JSONBox(["added": Describe.object(model.objects[idx], index: idx, model: model),
                                     "object_count": model.objects.count])
                 }
@@ -586,7 +632,7 @@ enum ToolCatalog {
     private static func sliceTools() -> [MCPTool] {
         [
             MCPTool("slice", title: "Slice",
-                    description: "Slices all objects with the current settings and returns the report: estimated print time, filament length / weight / cost, layer count, a per-feature time and material breakdown, and warnings. May take a few seconds for large models. Required before export_gcode after any change.",
+                    description: "Slices all objects with the current settings and returns the report: estimated print time, filament length / weight / cost, layer count, a per-feature time and material breakdown, and warnings. Multi-material prints add per_slot (filament per slot) and tool_change_count; calibration prints add the band table under calibration. Objects with role modifier / support_blocker / support_enforcer shape the result but are not printed. May take a few seconds for large models. Required before export_gcode after any change.",
                     idempotent: true) { server, _ in
                 let model = await server.host.model()
                 guard model.objects.contains(where: { $0.isVisible }) else {
@@ -606,7 +652,7 @@ enum ToolCatalog {
             },
 
             MCPTool("get_layer", title: "Inspect one layer",
-                    description: "Details of a single sliced layer: Z height, layer height, estimated duration, move count, tool-path length / filament / time per feature type, fan range and the printed bounding box. Select by 0-based layer index or by z_mm (nearest layer).",
+                    description: "Details of a single sliced layer: Z height, layer height, estimated duration, move count, tool-path length / filament / time per feature type, fan range, the printed bounding box, the filament slots used and, for calibration prints, the calibration value at that height. Select by 0-based layer index or by z_mm (nearest layer).",
                     schema: Schema.object([
                         "layer": Schema.integer("0-based layer index.", min: 0),
                         "z_mm": Schema.number("Height in mm; the nearest layer is returned. Used when layer is omitted.", min: 0),
@@ -668,6 +714,11 @@ enum ToolCatalog {
                     "extrusion_move_count": extrusionMoves,
                     "features": features,
                 ]
+                let tools = Set(layer.moves.filter { $0.feature.isExtrusion }.map { Int($0.tool) + 1 }).sorted()
+                if result.settings.filamentSlots.count > 1 { out["filament_slots_used"] = tools }
+                if let value = result.settings.process.calibrationValue(atZ: Double(layer.z)) {
+                    out["calibration_value"] = JSON.round(value, 4)
+                }
                 if extrusionMoves > 0 {
                     out["bounds_mm"] = ["min": [JSON.round(lo.x, 2), JSON.round(lo.y, 2)],
                                         "max": [JSON.round(hi.x, 2), JSON.round(hi.y, 2)]]

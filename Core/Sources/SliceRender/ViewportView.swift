@@ -94,6 +94,22 @@ final class ViewportMTKView: MTKView, MTKViewDelegate {
     override func otherMouseDragged(with event: NSEvent) { controller?.mouseDragged(to: point(event)) }
     override func otherMouseUp(with event: NSEvent) { controller?.mouseUp(at: point(event)) }
 
+    // Mouse-moved events drive the paint brush cursor.
+    private var hoverArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) { controller?.mouseMoved(to: point(event)) }
+    override func mouseEntered(with event: NSEvent) { controller?.mouseMoved(to: point(event)) }
+    override func mouseExited(with event: NSEvent) { controller?.mouseExited() }
+
     override func scrollWheel(with event: NSEvent) {
         controller?.scroll(dx: Float(event.scrollingDeltaX), dy: Float(event.scrollingDeltaY),
                            precise: event.hasPreciseScrollingDeltas, modifiers: event.modifierFlags, at: point(event))

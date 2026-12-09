@@ -11,15 +11,89 @@ public struct RenderObject: Sendable {
     public var isSelected: Bool
     /// Drawn with a warning tint when true (outside the build volume).
     public var isOutOfBounds: Bool
+    /// Models are drawn solid. Helper volumes (modifier / support blocker / support enforcer) are drawn
+    /// translucent with an outline, cast no shadow and are left out of overhang highlighting and painting.
+    public var role: ObjectRole
+    /// Brush paint, one byte per mesh triangle; painted triangles are tinted in prepare mode.
+    public var paint: MeshPaint
 
     public init(id: UUID, mesh: Mesh, transform: simd_float4x4, color: SIMD3<Float>,
-                isSelected: Bool = false, isOutOfBounds: Bool = false) {
+                isSelected: Bool = false, isOutOfBounds: Bool = false,
+                role: ObjectRole = .model, paint: MeshPaint = MeshPaint()) {
         self.id = id
         self.mesh = mesh
         self.transform = transform
         self.color = color
         self.isSelected = isSelected
         self.isOutOfBounds = isOutOfBounds
+        self.role = role
+        self.paint = paint
+    }
+
+    var isHelper: Bool { role != .model }
+}
+
+// MARK: - Paint tools
+
+/// The brush used while painting supports or seams onto models in prepare mode.
+public struct PaintBrush: Sendable, Equatable {
+    public var layer: MeshPaint.Layer
+    /// `.none` erases.
+    public var mark: MeshPaint.Mark
+    /// Brush radius in millimetres.
+    public var radius: Float
+
+    public init(layer: MeshPaint.Layer, mark: MeshPaint.Mark, radius: Float) {
+        self.layer = layer
+        self.mark = mark
+        self.radius = radius
+    }
+}
+
+/// Delivered through `ViewportController.onPaint` while the user drags the brush over a model.
+public enum PaintEvent: Sendable {
+    /// Mouse went down on a model (a `.paint` event for the first dab follows immediately).
+    case began
+    /// Apply the current brush to these triangles (indices into the object's mesh).
+    case paint(objectID: UUID, triangles: [Int])
+    /// Mouse released; the stroke is complete.
+    case ended
+}
+
+/// Result of a brush query: the surface point under the cursor and the triangles the brush touches.
+public struct TrianglePick: Sendable {
+    public let objectID: UUID
+    /// World-space hit point.
+    public let point: Vec3
+    /// World-space unit normal of the hit triangle, flipped towards the viewer.
+    public let normal: Vec3
+    /// The triangle under the cursor.
+    public let hitTriangle: Int
+    /// Front-facing triangles of the object within the brush radius of `point` (always contains `hitTriangle`).
+    public let triangles: [Int]
+}
+
+/// Colours of painted triangles, shared by the 3D view and the SwiftUI paint panel.
+public enum PaintPalette {
+    /// sRGB 0…1. `.none` returns a neutral colour (used for the eraser cursor).
+    public static func color(layer: MeshPaint.Layer, mark: MeshPaint.Mark) -> SIMD3<Float> {
+        switch (layer, mark) {
+        case (.support, .enforce): return SIMD3(0.16, 0.50, 1.00)
+        case (.support, .block): return SIMD3(0.93, 0.20, 0.18)
+        case (.seam, .enforce): return SIMD3(0.16, 0.80, 0.42)
+        case (.seam, .block): return SIMD3(0.74, 0.30, 0.92)
+        case (_, .none): return SIMD3(0.92, 0.92, 0.94)
+        }
+    }
+
+    /// sRGB 0…1 base colour of a helper volume, nil for ordinary models.
+    public static func helperColor(for role: ObjectRole) -> SIMD3<Float>? {
+        switch role {
+        case .model: return nil
+        case .modifier: return SIMD3(0.62, 0.64, 0.68)
+        case .supportBlocker: return SIMD3(0.93, 0.24, 0.20)
+        case .supportEnforcer: return SIMD3(0.18, 0.50, 1.00)
+        }
     }
 }
 
@@ -45,6 +119,8 @@ public enum ViewportMode: Sendable {
 
 public enum ToolpathColorMode: String, CaseIterable, Sendable, Identifiable {
     case feature, speed, layerHeight, lineWidth, fan, flow
+    /// Each move in the colour of the filament slot (tool) that prints it.
+    case filament
     public var id: String { rawValue }
     public var displayName: String {
         switch self {
@@ -54,13 +130,22 @@ public enum ToolpathColorMode: String, CaseIterable, Sendable, Identifiable {
         case .lineWidth: return "Line width"
         case .fan: return "Fan speed"
         case .flow: return "Volumetric flow"
+        case .filament: return "Filament"
         }
     }
 
-    /// Unit of the scalar shown in the legend ("" for feature mode).
+    /// True for the modes that map a number onto the gradient (and so have a `scalarRange`).
+    public var isScalar: Bool {
+        switch self {
+        case .feature, .filament: return false
+        default: return true
+        }
+    }
+
+    /// Unit of the scalar shown in the legend ("" for the feature and filament modes).
     public var unit: String {
         switch self {
-        case .feature: return ""
+        case .feature, .filament: return ""
         case .speed: return "mm/s"
         case .layerHeight, .lineWidth: return "mm"
         case .fan: return "%"
@@ -92,8 +177,25 @@ public enum ToolpathPalette {
         case .travel: return SIMD3(0.55, 0.57, 0.60)
         case .retract: return SIMD3(0.85, 0.20, 0.75)
         case .unretract: return SIMD3(0.20, 0.75, 0.85)
+        case .gapFill: return SIMD3(0.95, 0.95, 0.95)
+        case .wipeTower: return SIMD3(0.70, 0.62, 0.30)
         }
     }
+
+    /// Extrusion features in the order the legend lists them (walls first, helpers last).
+    public static let legendOrder: [FeatureType] = [
+        .outerWall, .innerWall, .gapFill, .topSurface, .solidInfill, .bottomSurface, .sparseInfill,
+        .bridge, .ironing, .support, .supportInterface, .skirtBrim, .wipeTower,
+    ]
+
+    /// Fallback sRGB colours for filament slots when the app has not supplied any (`.filament` colour mode).
+    public static let defaultToolColors: [SIMD3<Float>] = [
+        SIMD3(0.18, 0.61, 1.00), SIMD3(1.00, 0.58, 0.12), SIMD3(0.25, 0.78, 0.36), SIMD3(0.90, 0.26, 0.30),
+        SIMD3(0.66, 0.42, 0.92), SIMD3(0.98, 0.84, 0.22), SIMD3(0.20, 0.78, 0.80), SIMD3(0.92, 0.46, 0.76),
+    ]
+
+    /// Most tools the preview can colour individually.
+    public static let maxTools = 16
 
     static let gradientStops: [SIMD3<Float>] = [
         SIMD3(0.10, 0.25, 0.85),

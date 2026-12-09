@@ -16,6 +16,9 @@ public final class ViewportController: ObservableObject {
     /// Dragging selected objects across the bed. `delta` is the total world-space XY offset since the drag
     /// began; `finished` is true on mouse-up. The app applies the move and pushes updated objects back.
     public var onMoveSelection: ((_ delta: Vec3, _ finished: Bool) -> Void)?
+    /// Brush strokes while a paint brush is set (see `setPaintBrush`). The app applies the brush's mark to the
+    /// reported triangles and pushes the updated objects back with `setObjects`.
+    public var onPaint: ((PaintEvent) -> Void)?
 
     /// Value range currently mapped onto the gradient for the non-feature colour modes (for the legend).
     @Published public private(set) var scalarRange: ClosedRange<Float> = 0...1
@@ -40,6 +43,11 @@ public final class ViewportController: ObservableObject {
     private var animation: (from: OrbitCamera, to: OrbitCamera, start: CFTimeInterval, duration: Double)?
     private var animationTimer: Timer?
     private var press: Press?
+    private let bvhCache = MeshBVHCache()
+    /// Last known mouse position over the view (nil when outside), for the brush cursor.
+    private var hoverPoint: CGPoint?
+    /// The active paint brush; nil when painting is off.
+    public private(set) var paintBrush: PaintBrush?
 
     public init() {
         if let device = MTLCreateSystemDefaultDevice() {
@@ -72,14 +80,62 @@ public final class ViewportController: ObservableObject {
     public func setObjects(_ objects: [RenderObject]) {
         scene.objects = objects
         renderer?.pruneMeshCache(keeping: objects)
+        bvhCache.prune(keeping: Set(objects.map { ObjectIdentifier($0.mesh) }))
+        if paintBrush != nil {
+            prewarmPicking()
+            if let b = scene.brush, !objects.contains(where: { $0.id == b.objectID && !$0.isHelper }) {
+                scene.brush = nil
+            }
+        }
         redraw()
     }
 
     public func setMode(_ mode: ViewportMode) {
         guard mode != scene.mode else { return }
+        endPaintStroke()
         scene.mode = mode
         press = nil
+        updateBrushCursor()
         redraw()
+    }
+
+    // MARK: Paint tools
+
+    /// Turns painting on (non-nil) or off. While a brush is set in prepare mode, dragging on a model paints
+    /// (reported through `onPaint`) instead of moving it; dragging from empty space or with the right button
+    /// orbits, the middle button or Shift pans. A ring on the surface shows the brush footprint.
+    public func setPaintBrush(_ brush: PaintBrush?) {
+        guard brush != paintBrush else { return }
+        if brush == nil { endPaintStroke() }
+        paintBrush = brush
+        if let brush {
+            scene.paintLayerOnTop = brush.layer
+            prewarmPicking()
+        }
+        updateBrushCursor()
+        redraw()
+    }
+
+    /// Per-slot colours (linear RGB) for the `.filament` colour mode. Slots beyond the array use a built-in palette.
+    public func setToolColors(_ colors: [SIMD3<Float>]) {
+        guard scene.toolColors != colors else { return }
+        scene.toolColors = colors
+        redraw()
+    }
+
+    /// Brush query: the model surface under `point` (view coordinates, origin bottom-left) and that model's
+    /// front-facing triangles within `radius` millimetres of the hit point. Helper volumes are ignored.
+    /// Nil in preview mode or when no model is under the point. The first call for a mesh builds its
+    /// acceleration structure (once); later calls take well under a millisecond.
+    public func pickTriangles(at point: CGPoint, radius: Float) -> TrianglePick? {
+        guard scene.mode == .prepare else { return nil }
+        guard let hit = surfaceHit(ray(at: point), waitForBuild: true) else { return nil }
+        return brushTriangles(around: hit, radius: radius)
+    }
+
+    /// Builds picking structures for every model in the background so the first brush stroke is instant.
+    private func prewarmPicking() {
+        for o in scene.objects where !o.isHelper { bvhCache.prewarm(o.mesh) }
     }
 
     /// Highlights faces needing support (steeper than `angle` degrees from vertical) in prepare mode.
@@ -352,21 +408,176 @@ public final class ViewportController: ObservableObject {
     func pick(at p: CGPoint) -> Hit? {
         guard scene.mode == .prepare else { return nil }
         let ray = ray(at: p)
-        var bestT = Float.greatestFiniteMagnitude
-        var best: RenderObject?
+        // Nearest model and nearest helper volume are tracked separately (see below).
+        var modelT = Float.greatestFiniteMagnitude, helperT = Float.greatestFiniteMagnitude
+        var model: RenderObject?, helper: RenderObject?
         for o in scene.objects {
+            let limit = o.isHelper ? helperT : modelT
             let wb = o.mesh.bounds.transformed(by: o.transform)
-            guard let entry = wb.intersect(ray), entry < bestT else { continue }
+            guard let entry = wb.intersect(ray), entry < limit else { continue }
             let inv = o.transform.inverse
             let lo = inv.transformPoint(ray.origin)
             let ld = inv.transformDirection(ray.direction)
-            if let t = ViewportController.intersect(mesh: o.mesh, origin: lo, direction: ld), t < bestT {
-                bestT = t
-                best = o
+            let t: Float?
+            if let bvh = bvhCache.ready(o.mesh) {
+                t = bvh.nearestHit(origin: lo, direction: ld)?.t
+            } else {
+                t = ViewportController.intersect(mesh: o.mesh, origin: lo, direction: ld)
+            }
+            guard let t, t < limit else { continue }
+            if o.isHelper {
+                helperT = t
+                helper = o
+            } else {
+                modelT = t
+                model = o
             }
         }
-        guard let o = best else { return nil }
-        return Hit(id: o.id, point: ray.at(bestT), wasSelected: o.isSelected)
+        // Helper volumes are translucent and often enclose part of a model, so a click that reaches a model
+        // selects the model. A volume wins when nothing printable is behind it, or when it is already
+        // selected (so it can be grabbed and dragged wherever it is).
+        let bestT: Float
+        let best: RenderObject
+        switch (model, helper) {
+        case (nil, nil): return nil
+        case (let m?, nil): (bestT, best) = (modelT, m)
+        case (nil, let h?): (bestT, best) = (helperT, h)
+        case (let m?, let h?):
+            if helperT < modelT && h.isSelected { (bestT, best) = (helperT, h) } else { (bestT, best) = (modelT, m) }
+        }
+        return Hit(id: best.id, point: ray.at(bestT), wasSelected: best.isSelected)
+    }
+
+    struct SurfaceHit {
+        var object: RenderObject
+        var bvh: MeshBVH
+        var t: Float
+        var triangle: Int
+        var point: Vec3
+    }
+
+    /// Nearest model surface along a world ray (helper volumes are transparent to the brush). With
+    /// `waitForBuild` false, meshes whose acceleration structure is still being built are skipped.
+    func surfaceHit(_ ray: Ray, waitForBuild: Bool) -> SurfaceHit? {
+        var best: SurfaceHit?
+        for o in scene.objects where !o.isHelper {
+            let wb = o.mesh.bounds.transformed(by: o.transform)
+            guard let entry = wb.intersect(ray), entry < (best?.t ?? .greatestFiniteMagnitude) else { continue }
+            guard let bvh = waitForBuild ? bvhCache.get(o.mesh) : bvhCache.ready(o.mesh) else { continue }
+            let inv = o.transform.inverse
+            let lo = inv.transformPoint(ray.origin)
+            let ld = inv.transformDirection(ray.direction)
+            if let h = bvh.nearestHit(origin: lo, direction: ld), h.t < (best?.t ?? .greatestFiniteMagnitude) {
+                best = SurfaceHit(object: o, bvh: bvh, t: h.t, triangle: h.triangle, point: ray.at(h.t))
+            }
+        }
+        return best
+    }
+
+    /// The hit object's front-facing triangles that touch the sphere of `radius` around the hit point.
+    func brushTriangles(around hit: SurfaceHit, radius: Float) -> TrianglePick {
+        let o = hit.object
+        let mesh = o.mesh
+        let m = o.transform
+        let inv = m.inverse
+        let center = hit.point
+        let eye = scene.camera.eye
+        let r = max(radius, 0)
+        // Conservative mesh-space box around the world-space sphere.
+        var bmin = Vec3(repeating: .greatestFiniteMagnitude), bmax = Vec3(repeating: -.greatestFiniteMagnitude)
+        for i in 0..<8 {
+            let corner = center + Vec3(i & 1 == 0 ? -r : r, i & 2 == 0 ? -r : r, i & 4 == 0 ? -r : r)
+            let q = inv.transformPoint(corner)
+            bmin = simd_min(bmin, q)
+            bmax = simd_max(bmax, q)
+        }
+        let eyeLocal = inv.transformPoint(eye)
+        let facing: Float = simd_determinant(m) < 0 ? -1 : 1
+        let r2 = r * r
+        var triangles = [hit.triangle]
+        var normal = Vec3(0, 0, 1)
+        mesh.vertices.withUnsafeBufferPointer { v in
+            mesh.indices.withUnsafeBufferPointer { idx in
+                let ht = hit.triangle
+                let ha = m.transformPoint(v[Int(idx[ht * 3])])
+                let hb = m.transformPoint(v[Int(idx[ht * 3 + 1])])
+                let hc = m.transformPoint(v[Int(idx[ht * 3 + 2])])
+                let n = simd_cross(hb - ha, hc - ha)
+                let l = simd_length(n)
+                if l > 1e-20 {
+                    normal = n / l
+                    if simd_dot(normal, eye - center) < 0 { normal = -normal }
+                }
+                guard r > 0 else { return }
+                hit.bvh.forEachTriangle(overlappingMin: bmin, max: bmax) { t in
+                    if t == ht { return }
+                    let a = v[Int(idx[t * 3])], b = v[Int(idx[t * 3 + 1])], c = v[Int(idx[t * 3 + 2])]
+                    if simd_dot(simd_cross(b - a, c - a), eyeLocal - a) * facing <= 0 { return }
+                    let q = closestPointOnTriangle(center, m.transformPoint(a), m.transformPoint(b), m.transformPoint(c))
+                    if simd_length_squared(q - center) <= r2 { triangles.append(t) }
+                }
+            }
+        }
+        return TrianglePick(objectID: o.id, point: center, normal: normal, hitTriangle: hit.triangle, triangles: triangles)
+    }
+
+    // MARK: Brush cursor and strokes
+
+    private var isPainting: Bool { paintBrush != nil && scene.mode == .prepare }
+
+    /// Moves the brush ring to the model surface under the mouse (or hides it).
+    private func updateBrushCursor() {
+        var cursor: SceneState.BrushCursor?
+        if let brush = paintBrush, scene.mode == .prepare, let p = hoverPoint,
+           let hit = surfaceHit(ray(at: p), waitForBuild: false) {
+            cursor = SceneState.BrushCursor(objectID: hit.object.id, center: hit.point, radius: brush.radius,
+                                            color: PaintPalette.color(layer: brush.layer, mark: brush.mark))
+        }
+        if cursor != scene.brush {
+            scene.brush = cursor
+            redraw()
+        }
+    }
+
+    func mouseMoved(to p: CGPoint) {
+        hoverPoint = p
+        if paintBrush != nil { updateBrushCursor() }
+    }
+
+    func mouseExited() {
+        hoverPoint = nil
+        if paintBrush != nil { updateBrushCursor() }
+    }
+
+    /// Paints along the mouse path from `from` to `to`, sampling often enough that fast drags leave no gaps.
+    private func paintStroke(from: CGPoint, to: CGPoint, includeStart: Bool) {
+        guard let brush = paintBrush else { return }
+        let dx = to.x - from.x, dy = to.y - from.y
+        let steps = max(1, min(48, Int((dx * dx + dy * dy).squareRoot() / 5)))
+        var batchID: UUID?
+        var batch: [Int] = []
+        func flush() {
+            if let id = batchID, !batch.isEmpty { onPaint?(.paint(objectID: id, triangles: batch)) }
+            batch.removeAll(keepingCapacity: true)
+        }
+        for i in (includeStart ? 0...0 : 1...steps) {
+            let f = CGFloat(i) / CGFloat(steps)
+            let p = CGPoint(x: from.x + dx * f, y: from.y + dy * f)
+            guard let pick = pickTriangles(at: p, radius: brush.radius) else { continue }
+            if pick.objectID != batchID {
+                flush()
+                batchID = pick.objectID
+            }
+            batch.append(contentsOf: pick.triangles)
+        }
+        flush()
+    }
+
+    private func endPaintStroke() {
+        if press?.kind == .paint {
+            press = nil
+            onPaint?(.ended)
+        }
     }
 
     /// Nearest ray/triangle hit (Möller–Trumbore, two-sided). `direction` need not be normalised.
@@ -412,7 +623,7 @@ public final class ViewportController: ObservableObject {
     // MARK: Mouse interaction (called by the view; points are in view coordinates, origin bottom-left)
 
     private struct Press {
-        enum Kind { case orbit, pan, object, empty }
+        enum Kind { case orbit, pan, object, empty, paint }
         var kind: Kind
         var start: CGPoint
         var last: CGPoint
@@ -427,15 +638,29 @@ public final class ViewportController: ObservableObject {
 
     func mouseDown(at p: CGPoint, button: Int, modifiers: NSEvent.ModifierFlags, clickCount: Int) {
         stopAnimation()
+        hoverPoint = p
+        let shift = modifiers.contains(.shift)
         if button != 0 {
-            press = Press(kind: .pan, start: p, last: p)
+            // While painting, the left button belongs to the brush, so the right button orbits instead of panning.
+            press = Press(kind: isPainting && button == 1 && !shift ? .orbit : .pan, start: p, last: p)
             return
         }
         if modifiers.contains(.option) {
             press = Press(kind: .orbit, start: p, last: p)
             return
         }
-        let shift = modifiers.contains(.shift)
+        if isPainting {
+            if !shift, surfaceHit(ray(at: p), waitForBuild: true) != nil {
+                press = Press(kind: .paint, start: p, last: p)
+                onPaint?(.began)
+                paintStroke(from: p, to: p, includeStart: true)
+                updateBrushCursor()
+            } else {
+                // Empty space: navigate, and leave the selection alone.
+                press = Press(kind: shift ? .pan : .orbit, start: p, last: p)
+            }
+            return
+        }
         let extend = shift || modifiers.contains(.command)
         if let hit = pick(at: p) {
             if !hit.wasSelected { onSelect?(hit.id, extend) }
@@ -458,6 +683,15 @@ public final class ViewportController: ObservableObject {
 
     func mouseDragged(to p: CGPoint) {
         guard var pr = press else { return }
+        hoverPoint = p
+        if pr.kind == .paint {
+            paintStroke(from: pr.last, to: p, includeStart: false)
+            pr.last = p
+            pr.moved = true
+            press = pr
+            updateBrushCursor()
+            return
+        }
         if !pr.moved {
             let dx = p.x - pr.start.x, dy = p.y - pr.start.y
             if dx * dx + dy * dy < 9 { return }
@@ -481,6 +715,8 @@ public final class ViewportController: ObservableObject {
                 pr.lastDelta = delta
                 onMoveSelection?(delta, false)
             }
+        case .paint:
+            break
         }
         press = pr
     }
@@ -501,7 +737,11 @@ public final class ViewportController: ObservableObject {
             if !pr.moved, pr.wasSelected, let id = pr.hitID { onSelect?(id, true) }
         case .orbit:
             break
+        case .paint:
+            onPaint?(.ended)
         }
+        hoverPoint = p
+        if paintBrush != nil { updateBrushCursor() }
     }
 
     func scroll(dx: Float, dy: Float, precise: Bool, modifiers: NSEvent.ModifierFlags, at p: CGPoint) {
@@ -533,6 +773,7 @@ public final class ViewportController: ObservableObject {
         scene.camera.pitch -= dy * 0.0075
         scene.camera.clampPitch()
         autoFramed = false
+        if paintBrush != nil { updateBrushCursor() }
         redraw()
     }
 
@@ -541,6 +782,7 @@ public final class ViewportController: ObservableObject {
         let s = 2 * cam.distance * tan(cam.fovY * 0.5) / Float(max(viewSize.height, 1))
         scene.camera.target -= cam.right * (dx * s) + cam.up * (dy * s)
         autoFramed = false
+        if paintBrush != nil { updateBrushCursor() }
         redraw()
     }
 
@@ -557,6 +799,7 @@ public final class ViewportController: ObservableObject {
         }
         scene.camera.distance = newDist
         autoFramed = false
+        if paintBrush != nil { updateBrushCursor() }
         redraw()
     }
 

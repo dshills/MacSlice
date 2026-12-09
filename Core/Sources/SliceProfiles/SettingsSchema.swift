@@ -137,6 +137,10 @@ private func buildEntries() -> [Entry] {
     b.number("elephantFootCompensation", \.process.elephantFootCompensation, "Elephant foot compensation", unit: "mm",
              0...1, step: 0.01, advanced: true,
              "Shrinks the first layer outline by this amount to cancel the bulge caused by squishing the first layer into the bed.")
+    b.toggle("thinWalls", \.process.thinWalls, "Detect thin walls", advanced: true,
+             "Prints features narrower than two line widths as a single line of matching width instead of leaving them out. Turn off if thin fins come out stringy.")
+    b.toggle("gapFill", \.process.gapFill, "Fill gaps", advanced: true,
+             "Fills the narrow slivers left between walls, and between walls and infill, with lines of matching width. Makes thin parts solid and stronger.")
     b.toggle("ironing", \.process.ironing, "Ironing",
              "Runs the hot nozzle over top surfaces a second time with very little flow to leave them glassy smooth. Adds print time.")
     b.number("ironingFlow", \.process.ironingFlow, "Ironing flow", 0.02...0.5, step: 0.01, advanced: true,
@@ -219,6 +223,8 @@ private func buildEntries() -> [Entry] {
              "Speed for lines printed over thin air. Slow, well-cooled bridges sag less.")
     b.number("supportSpeed", \.process.supportSpeed, "Supports", unit: "mm/s", 5...1000, step: 5, advanced: true,
              "Speed of support structures.")
+    b.number("gapFillSpeed", \.process.gapFillSpeed, "Gap fill", unit: "mm/s", 5...300, step: 5, advanced: true,
+             "Speed for thin-wall and gap-fill lines. Their width changes along the line, so they print best at a moderate speed.")
     b.number("travelSpeed", \.process.travelSpeed, "Travel", unit: "mm/s", 10...1000, step: 10, advanced: true,
              "Speed of non-printing moves. Limited by the printer's maximum travel speed.")
     b.number("defaultAcceleration", \.process.defaultAcceleration, "Acceleration", unit: "mm/s²", 100...50000, step: 100,
@@ -284,10 +290,47 @@ private func buildEntries() -> [Entry] {
     b.number("skirtDistance", \.process.skirtDistance, "Skirt distance", unit: "mm", 0...50, step: 0.5, advanced: true,
              "Gap between the skirt and the model.")
 
+    b.integer("raftLayers", \.process.raftLayers, "Raft layers", 0...10, advanced: true,
+              "Prints the model on a disposable platform of this many layers. Helps warp-prone materials and uneven beds. 0 turns the raft off.")
+    b.number("raftMargin", \.process.raftMargin, "Raft margin", unit: "mm", 0...30, step: 0.5, advanced: true,
+             "How far the raft sticks out beyond the model's first layer. A wider raft grips the bed better.")
+    b.number("raftGap", \.process.raftGap, "Raft air gap", unit: "mm", 0...1, step: 0.01, advanced: true,
+             "Vertical gap between the raft and the model. A larger gap peels off more easily but leaves a rougher underside.")
+
     b.section(.process, "Travel")
     b.toggle("retractOnlyWhenCrossingWalls", \.process.retractOnlyWhenCrossingWalls, "Retract only when crossing walls",
              advanced: true,
              "Skips retraction for travel moves that stay inside infill, where a little oozing is invisible. Saves time and extruder wear.")
+
+    b.section(.process, "Multi-material")
+    b.toggle("wipeTower", \.process.wipeTower, "Wipe tower", advanced: true,
+             "Prints a small tower where the nozzle purges the old colour after each filament change. Only used when the print needs more than one filament.")
+    b.number("wipeTowerX", \.process.wipeTowerX, "Wipe tower X", unit: "mm", 0...2000, step: 1, advanced: true,
+             "Position of the wipe tower's front-left corner, measured from the left edge of the bed.")
+    b.number("wipeTowerY", \.process.wipeTowerY, "Wipe tower Y", unit: "mm", 0...2000, step: 1, advanced: true,
+             "Position of the wipe tower's front-left corner, measured from the front edge of the bed.")
+    b.number("wipeTowerWidth", \.process.wipeTowerWidth, "Wipe tower width", unit: "mm", 10...200, step: 1, advanced: true,
+             "Width of the wipe tower. A wider tower is more stable on tall prints but takes more bed space.")
+    b.number("purgeVolume", \.process.purgeVolume, "Purge volume", unit: "mm³", 0...1000, step: 5, advanced: true,
+             "Filament pushed out after each change to flush the previous colour. Raise it if colours bleed into each other, especially dark to light.")
+
+    b.section(.process, "Output")
+    b.toggle("arcFitting", \.process.arcFitting, "Arc fitting", advanced: true,
+             "Replaces runs of short segments on curves with G2/G3 arc commands. Smaller files and smoother motion, but the firmware must support arcs (Klipper needs gcode_arcs enabled).")
+    b.number("arcTolerance", \.process.arcTolerance, "Arc tolerance", unit: "mm", 0.005...0.5, step: 0.005, advanced: true,
+             "Largest distance a fitted arc may stray from the original path. Smaller values follow the model more closely but fit fewer arcs.")
+
+    b.section(.process, "Calibration")
+    b.choice("calibration", \.process.calibration, "Calibration print", advanced: true,
+             "Sweeps one parameter up the print in bands so you can pick the best value by eye. Normally set from the Calibration menu; leave Off for real prints.") {
+        (v: CalibrationMode) in v.displayName
+    }
+    b.number("calibrationStart", \.process.calibrationStart, "Start value", 0...500, step: 0.01, advanced: true,
+             "Value of the swept parameter in the lowest band: °C for temperature, mm for retraction, mm³/s for flow, or the pressure advance factor.")
+    b.number("calibrationStep", \.process.calibrationStep, "Step per band", -100...100, step: 0.01, advanced: true,
+             "How much the swept parameter changes from one band to the next. Negative values count down.")
+    b.number("calibrationBandHeight", \.process.calibrationBandHeight, "Band height", unit: "mm", 0.5...50, step: 0.5, advanced: true,
+             "Height of each band. Match it to the blocks or markings on the calibration model.")
 
     // ───────────── Filament ─────────────
 
@@ -377,6 +420,15 @@ private func buildEntries() -> [Entry] {
     b.number("maxAcceleration", \.printer.maxAcceleration, "Max acceleration", unit: "mm/s²", 100...100000, step: 100,
              advanced: true,
              "Highest acceleration the machine handles reliably. Process accelerations above this are clamped.")
+    b.number("jerk", \.printer.jerk, "Jerk", unit: "mm/s", 1...50, step: 0.5, advanced: true,
+             "Largest instant speed change at a corner. Only used for the print-time estimate.")
+    b.number("maxZSpeed", \.printer.maxZSpeed, "Max Z speed", unit: "mm/s", 1...200, step: 1, advanced: true,
+             "Fastest the Z axis moves. Affects the time estimate for z-hops and layer changes.")
+    b.number("maxZAcceleration", \.printer.maxZAcceleration, "Max Z acceleration", unit: "mm/s²", 20...20000, step: 10,
+             advanced: true, "Z-axis acceleration. Affects the time estimate for z-hops and layer changes.")
+    b.number("maxRetractAcceleration", \.printer.maxRetractAcceleration, "Retraction acceleration", unit: "mm/s²",
+             100...50000, step: 50, advanced: true,
+             "Extruder acceleration during retraction. Only used for the print-time estimate.")
 
     b.section(.printer, "Retraction")
     b.number("retractLength", \.printer.retractLength, "Retraction length", unit: "mm", 0...15, step: 0.1,
@@ -396,6 +448,8 @@ private func buildEntries() -> [Entry] {
            "Commands run before the print: heating, homing, levelling and priming. Placeholders such as {nozzle_temp_first_layer} and {bed_temp_first_layer} are filled in when slicing.")
     b.text("endGCode", \.printer.endGCode, "End G-code", multiline: true, advanced: true,
            "Commands run after the print: retract, move away, and switch off heaters, fan and motors.")
+    b.text("toolChangeGCode", \.printer.toolChangeGCode, "Filament change G-code", multiline: true, advanced: true,
+           "Commands run at every filament change. Leave empty to send T{tool}. Use M600 for a manual swap on a single-extruder printer. Placeholders: {tool}, {previous_tool}, {nozzle_temp}.")
 
     return b.entries
 }
@@ -533,6 +587,37 @@ public enum SettingsSchema {
             throw SettingsError.invalidValue(key: key, reason: "value has the wrong type")
         }
         try set(key, to: value, in: &settings)
+    }
+
+    // MARK: Filament slots
+
+    // `PrintSettings.extraFilaments` (slots 1…) is a list, not a scalar setting, so it has no descriptor of
+    // its own: slots are added and removed as a whole. `filament.*` keys address slot 0 unless a slot is given.
+
+    /// Value of a setting, reading `filament.*` keys from the given filament slot (0 = main filament).
+    /// Returns nil for an unknown key or a slot that does not exist.
+    public static func value(for key: String, in settings: PrintSettings, filamentSlot slot: Int) -> SettingValue? {
+        guard slot != 0, descriptor(for: key)?.category == .filament else { return value(for: key, in: settings) }
+        guard slot >= 1, slot <= settings.extraFilaments.count else { return nil }
+        var scratch = settings
+        scratch.filament = settings.extraFilaments[slot - 1]
+        return value(for: key, in: scratch)
+    }
+
+    /// Validates and applies a value, writing `filament.*` keys to the given filament slot (0 = main filament).
+    public static func set(_ key: String, to value: SettingValue, in settings: inout PrintSettings,
+                           filamentSlot slot: Int) throws {
+        guard slot != 0, descriptor(for: key)?.category == .filament else {
+            try set(key, to: value, in: &settings)
+            return
+        }
+        guard slot >= 1, slot <= settings.extraFilaments.count else {
+            throw SettingsError.invalidValue(key: key, reason: "there is no filament slot \(slot + 1)")
+        }
+        var scratch = settings
+        scratch.filament = settings.extraFilaments[slot - 1]
+        try set(key, to: value, in: &scratch)
+        settings.extraFilaments[slot - 1] = scratch.filament
     }
 
     /// Current value of every setting, keyed by descriptor key.

@@ -123,6 +123,9 @@ private func makePrinter(id: String, name: String, vendor: String,
                          limits: Limits, retraction: Retraction = .direct,
                          levelling: [String] = [],
                          originAtCenter: Bool = false,
+                         startGCode: String? = nil, endGCode: String? = nil,
+                         jerk: Double? = nil,
+                         zLimits: (speed: Double, accel: Double)? = nil, retractAccel: Double? = nil,
                          notes: String = "") -> PrinterProfile {
     var p = PrinterProfile(id: id, name: name, vendor: vendor)
     p.bedWidth = size.0
@@ -136,14 +139,20 @@ private func makePrinter(id: String, name: String, vendor: String,
     p.maxPrintSpeed = limits.print
     p.maxTravelSpeed = limits.travel
     p.maxAcceleration = limits.accel
+    // Corner-speed allowance for the time estimate; fast input-shaped machines corner harder.
+    p.jerk = jerk ?? (limits.accel >= 8000 ? 12 : 9)
+    p.maxZSpeed = motion == .bedSlinger ? 12 : 20
+    p.maxZAcceleration = 500
+    p.maxRetractAcceleration = retractAccel ?? 5000
+    if let zLimits { p.maxZSpeed = zLimits.speed; p.maxZAcceleration = zLimits.accel }
     p.retractLength = retraction.length
     p.retractSpeed = retraction.speed
     p.deretractSpeed = retraction.speed
     p.zHop = retraction.zHop
     p.minTravelForRetraction = retraction.minTravel
     p.notes = notes
-    p.startGCode = makeStartGCode(p, levelling: levelling)
-    p.endGCode = makeEndGCode(p, motion: motion)
+    p.startGCode = startGCode ?? makeStartGCode(p, levelling: levelling)
+    p.endGCode = endGCode ?? makeEndGCode(p, motion: motion)
     return p
 }
 
@@ -158,6 +167,47 @@ private let klipperZTilt = ["Z_TILT_ADJUST ; level the bed", "G28 Z ; re-home Z 
 
 private let bambuNote = "Start and end G-code are a generic Marlin-compatible sequence, not Bambu Lab's proprietary "
     + "routine (no AMS handling, vibration compensation or lidar calibration). Review before printing."
+
+// Original Prusa i3 MK3S / MK3S+. Values and sequences are taken from the PrusaResearch vendor bundle that ships
+// with PrusaSlicer 2.9 ("Original Prusa i3 MK3S & MK3S+", normal mode), with these deliberate differences:
+//  - plain `G80` instead of the print-area form, which only firmware 3.14+ understands;
+//  - `M221 S100` instead of Prusa's `M221 S95`: the flow reduction lives in the filament's flow ratio instead;
+//  - no `M115` firmware-version nag and no `M907` extruder-current tweak (the firmware default is kept).
+private let mk3sStartGCode = """
+; MacSlice start G-code: Original Prusa i3 MK3S / MK3S+ (from Prusa's own profile)
+M862.3 P "MK3S" ; printer model check
+M862.1 P{nozzle_diameter} ; nozzle diameter check
+G90 ; use absolute coordinates
+M83 ; extruder relative mode
+M104 S{nozzle_temp_first_layer} ; set extruder temp
+M140 S{bed_temp_first_layer} ; set bed temp
+M190 S{bed_temp_first_layer} ; wait for bed temp
+M109 S{nozzle_temp_first_layer} ; wait for extruder temp
+G28 W ; home all without mesh bed level
+G80 ; mesh bed levelling
+G1 Z0.2 F720
+G1 Y-3 F1000 ; go outside print area
+G92 E0
+G1 X60 E9 F1000 ; intro line
+G1 X100 E12.5 F1000 ; intro line
+G92 E0
+M221 S100 ; firmware flow at 100 %: flow is set by the filament's flow ratio
+"""
+
+private let mk3sEndGCode = """
+; MacSlice end G-code: Original Prusa i3 MK3S / MK3S+ (from Prusa's own profile)
+G1 E-0.8 F2100 ; retract
+G1 Z{lift_z} F720 ; move print head up
+G1 X0 Y200 F3600 ; park
+G1 Z{park_z} F720 ; move print head further up
+G4 ; wait
+M221 S100 ; reset flow
+M900 K0 ; reset linear advance
+M104 S0 ; turn off temperature
+M140 S0 ; turn off heatbed
+M107 ; turn off fan
+M84 ; disable motors
+"""
 
 // MARK: - Library
 
@@ -187,6 +237,14 @@ extension ProfileLibrary {
                         levelling: marlinProbe, notes: bambuNote),
 
             // Prusa
+            makePrinter(id: "prusa-mk3s", name: "Original Prusa i3 MK3S / MK3S+", vendor: "Prusa",
+                        size: (250, 210, 210), flavor: .marlin, motion: .bedSlinger,
+                        limits: Limits(print: 200, travel: 200, accel: 1000),
+                        retraction: Retraction(length: 0.8, speed: 35, zHop: 0.4, minTravel: 1),
+                        startGCode: mk3sStartGCode, endGCode: mk3sEndGCode,
+                        jerk: 8, zLimits: (12, 200), retractAccel: 1250,
+                        notes: "Limits, retraction and start/end G-code come from Prusa's own PrusaSlicer profile "
+                            + "(normal mode). Pair it with a Prusament filament and an @MK3S process preset."),
             makePrinter(id: "prusa-mk4s", name: "Original Prusa MK4S", vendor: "Prusa",
                         size: (250, 210, 220), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 300, travel: 300, accel: 4000),

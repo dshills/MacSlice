@@ -6,7 +6,12 @@ import SliceKit
 
 enum SupportGenerator {
     /// Returns (support body + interface region, interface region) per layer.
+    /// - Parameters:
+    ///   - block: per layer, areas where no support may start (support blockers, painted or volumes).
+    ///   - enforce: per layer, areas where any overhang is supported regardless of angle.
+    ///   - enforcedOnly: supports are switched off in the profile; only enforced areas get support.
     static func generate(geoms: [LayerGeom], zs: [LayerPlanner.LayerZ], cfg: Cfg,
+                         block: [Region]? = nil, enforce: [Region]? = nil, enforcedOnly: Bool = false,
                          isCancelled: @escaping @Sendable () -> Bool,
                          progress: (Double) -> Void) throws -> ([Region], [Region]) {
         let n = geoms.count
@@ -23,8 +28,22 @@ enum SupportGenerator {
             guard i >= 1, !g[i].outline.isEmpty, !isCancelled() else { return .empty }
             let below = g[i - 1].outline
             let allowed = zs[i].height * tan(angle)
-            let oh = below.isEmpty ? g[i].outline : g[i].outline.subtracting(below.offset(allowed))
-            if oh.isEmpty || oh.area() < 0.3 { return .empty }
+            var oh = Region.empty
+            var minArea = 0.3
+            if !enforcedOnly {
+                oh = below.isEmpty ? g[i].outline : g[i].outline.subtracting(below.offset(allowed))
+            }
+            if let enforce, !enforce[i].isEmpty {
+                // Inside an enforcer anything that is not resting on the layer below counts.
+                let any = below.isEmpty ? g[i].outline : g[i].outline.subtracting(below.offset(w * 0.05))
+                let forced = any.intersection(enforce[i])
+                if !forced.isEmpty {
+                    oh = oh.isEmpty ? forced : oh.union(forced)
+                    minArea = 0.05      // enforced slivers on gentle slopes still count
+                }
+            }
+            if let block, !block[i].isEmpty, !oh.isEmpty { oh = oh.subtracting(block[i]) }
+            if oh.isEmpty || oh.area() < minArea { return .empty }
             return oh.offset(w * 1.5)
         }
         if isCancelled() { throw SliceError.cancelled }
@@ -98,26 +117,19 @@ enum SupportGenerator {
 // MARK: - Path generation
 
 enum PathBuilder {
-    static func build(layer i: Int, zs: [LayerPlanner.LayerZ], geoms: [LayerGeom], surfaces s: LayerSurfaces,
-                      support: Region, interface: Region, cfg: Cfg) -> LayerPlan {
+    /// Walls and fills of one part on one layer, grouped by island.
+    /// - Parameter belowPolys: outline of everything printed on the layer below (all parts), for bridge detection.
+    static func islands(layer i: Int, zs: [LayerPlanner.LayerZ], geom g: LayerGeom, belowPolys: [Polygon],
+                        surfaces s: LayerSurfaces, cfg: Cfg) -> [IslandPlan] {
         let h = zs[i].height
-        var plan = LayerPlan(index: i, z: zs[i].top, height: h)
-        plan.zBottom = zs[i].bottom
-        let g = geoms[i]
         let p = cfg.p
-        plan.outlinePolys = g.outlinePolys
-        plan.spiral = p.spiralVase && i >= p.bottomLayers
+        let spiralLayer = p.spiralVase && i >= p.bottomLayers
         let w = cfg.wallWidths(layer: i)
-
-        // Supports
-        if !support.isEmpty {
-            plan.support = supportPaths(layer: i, height: h, support: support, interface: interface, cfg: cfg)
-        }
-        guard !g.outline.isEmpty else { return plan }
+        guard !g.outline.isEmpty else { return [] }
 
         let islands = g.islands
-        plan.islands = islands.map { IslandPlan(anchor: $0.outer[0]) }
-        guard !islands.isEmpty else { return plan }
+        var out = islands.map { IslandPlan(anchor: $0.outer[0], tool: cfg.tool, seam: p.seamPosition) }
+        guard !islands.isEmpty else { return [] }
 
         func islandIndex(_ pt: Vec2) -> Int {
             var best = -1
@@ -152,19 +164,19 @@ enum PathBuilder {
             let v = cfg.speed(feature, layer: i, width: width, height: h)
             for loop in loops {
                 var pts = loop
-                if depth == 0 && p.fuzzySkin && i > 0 && !plan.spiral {
+                if depth == 0 && p.fuzzySkin && i > 0 && !spiralLayer {
                     pts = fuzzy(pts, thickness: p.fuzzySkinThickness, pointDistance: p.fuzzySkinPointDistance, rng: &rng)
                 }
                 let path = ExtPath(pts: pts, closed: true, feature: feature, width: width, height: h, ePerMM: e, speed: v)
                 let k = islandIndex(loop[0])
                 if depth == 0 {
-                    plan.islands[k].outerWalls.append(path)
+                    out[k].outerWalls.append(path)
                 } else {
-                    plan.islands[k].innerWalls.append(path)
+                    out[k].innerWalls.append(path)
                 }
             }
         }
-        if plan.spiral { return plan }
+        if spiralLayer { return out }
 
         func add(_ lines: [[Vec2]], closed: Bool = false, feature: FeatureType, width: Double, ePerMM: Double, ordered: Bool) {
             guard !lines.isEmpty else { return }
@@ -176,7 +188,22 @@ enum PathBuilder {
                     ExtPath(pts: l, closed: closed, feature: feature, width: width, height: h, ePerMM: ePerMM, speed: v))
             }
             for k in 0..<islands.count where !buckets[k].isEmpty {
-                plan.islands[k].groups.append(PathGroup(paths: buckets[k], ordered: ordered))
+                out[k].groups.append(PathGroup(paths: buckets[k], ordered: ordered))
+            }
+        }
+
+        // Thin walls and gap fill: after the walls, before any infill.
+        if !g.gapLines.isEmpty {
+            var buckets = [[ExtPath]](repeating: [], count: islands.count)
+            for l in g.gapLines where l.pts.count >= 2 {
+                let probe = l.closed ? l.pts[0] : (l.pts[0] + l.pts[1]) * 0.5
+                buckets[islands.count == 1 ? 0 : islandIndex(probe)].append(
+                    ExtPath(pts: l.pts, closed: l.closed, feature: .gapFill, width: l.width, height: h,
+                            ePerMM: cfg.ePerMM(l.width, h),
+                            speed: cfg.speed(.gapFill, layer: i, width: l.width, height: h)))
+            }
+            for k in 0..<islands.count where !buckets[k].isEmpty {
+                out[k].groups.append(PathGroup(paths: buckets[k], ordered: false))
             }
         }
 
@@ -199,6 +226,15 @@ enum PathBuilder {
                 add(lines, feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: presorted)
             }
         }
+        // Modifier volumes: same idea, their own density and pattern.
+        for zone in s.zones {
+            let polys = zone.region.polygons(minArea: 0.2)
+            guard !polys.isEmpty else { continue }
+            let density = Swift.max(1, Swift.min(100, zone.density)) / 100
+            let lines = Fill.sparse(pattern: zone.pattern, region: zone.region, polygons: polys, edges: EdgeSet(polygons: polys),
+                                    lineSpacing: w.infill / density, baseAngle: baseAngle, layerIndex: i, z: zs[i].sliceZ)
+            add(lines, feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: false)
+        }
         if !s.solid.isEmpty {
             let polys = s.solid.polygons(minArea: 0.05)
             add(Fill.solid(polygons: polys, angle: solidAngle, spacing: solidSpacing, monotonic: false),
@@ -215,7 +251,7 @@ enum PathBuilder {
                         feature: .bottomSurface, width: solidW, ePerMM: solidE, ordered: true)
                 }
             } else if !polys.isEmpty {
-                let below = EdgeSet(polygons: geoms[i - 1].outlinePolys)
+                let below = EdgeSet(polygons: belowPolys)
                 let ang = bridgeAngle(polys: polys, below: below, fallback: solidAngle)
                 let bw = cfg.nozzle
                 add(Fill.solid(polygons: polys, angle: ang, spacing: bw * 1.05),
@@ -236,13 +272,13 @@ enum PathBuilder {
                 let region = s.top.offset(-cfg.nozzle * 0.5)
                 let ipolys = region.polygons(minArea: 0.2)
                 if !ipolys.isEmpty {
-                    let e = Swift.max(0.01, Swift.min(0.5, p.ironingFlow)) * (sp * h) / cfg.filamentArea * cfg.s.filament.flowRatio
+                    let e = Swift.max(0.01, Swift.min(0.5, p.ironingFlow)) * (sp * h) / cfg.filamentArea * cfg.flow
                     add(Fill.solid(polygons: ipolys, angle: solidAngle + Double.pi / 2, spacing: sp),
                         feature: .ironing, width: cfg.nozzle, ePerMM: e, ordered: true)
                 }
             }
         }
-        return plan
+        return out
     }
 
     static func supportPaths(layer i: Int, height h: Double, support: Region, interface: Region, cfg: Cfg) -> [PathGroup] {

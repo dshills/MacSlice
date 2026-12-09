@@ -28,6 +28,9 @@ struct IslandPlan {
     var innerWalls: [ExtPath] = []
     var groups: [PathGroup] = []
     var anchor: Vec2
+    /// Filament slot that prints this island.
+    var tool: Int = 0
+    var seam: SeamPosition = .aligned
 }
 
 struct LayerPlan {
@@ -41,6 +44,9 @@ struct LayerPlan {
     /// Spiral-vase layer: a single outer wall with continuously rising Z.
     var spiral = false
     var zBottom: Double = 0
+    /// Painted seam hints for this layer: outer-wall seams snap to `seamEnforce` and avoid `seamBlock`.
+    var seamEnforce: [Vec2] = []
+    var seamBlock: [Vec2] = []
 }
 
 struct LayerGeom {
@@ -51,6 +57,8 @@ struct LayerGeom {
     var walls: [[Polygon]] = []
     /// Area to be filled (inside the innermost wall, including the overlap).
     var inner: Region = .empty
+    /// Thin walls and gap fill: single lines of their own width, printed after the walls.
+    var gapLines: [GapLine] = []
 }
 
 struct LayerSurfaces {
@@ -58,12 +66,41 @@ struct LayerSurfaces {
     var bottom: Region = .empty
     var solid: Region = .empty
     var sparse: Region = .empty
+    /// Interior areas inside modifier volumes, filled with their own density and pattern.
+    var zones: [FillZone] = []
+}
+
+struct FillZone {
+    var region: Region
+    /// Percent 0–100.
+    var density: Double
+    var pattern: InfillPattern
+}
+
+/// A helper volume cut into one region per layer.
+struct VolumeSlices {
+    var overrides: ObjectOverrides
+    var regions: [Region]
+}
+
+/// Models that share a filament slot and the same overrides are sliced together as one part.
+struct Part {
+    var members: [Int]
+    var tool: Int
+    var overrides: ObjectOverrides
+    var cfg: Cfg
 }
 
 /// Settings resolved into the numbers the pipeline needs.
 struct Cfg {
     let s: PrintSettings
+    /// Process profile with any per-object overrides applied.
     let p: ProcessProfile
+    /// Filament slot and its filament.
+    let tool: Int
+    let fil: FilamentProfile
+    /// Extrusion multiplier: the filament's flow ratio times any per-object flow multiplier.
+    let flow: Double
     let nozzle: Double
     let filamentArea: Double
     let lineW: Double
@@ -71,11 +108,14 @@ struct Cfg {
     let firstW: Double
     let infillW: Double
 
-    init(_ s: PrintSettings) {
+    init(_ s: PrintSettings, tool: Int = 0, overrides: ObjectOverrides = ObjectOverrides()) {
         self.s = s
-        self.p = s.process
+        self.p = overrides.isEmpty ? s.process : overrides.applied(to: s.process)
+        self.tool = tool
+        fil = s.filament(slot: tool)
+        flow = fil.flowRatio * Swift.max(0.1, overrides.flowMultiplier ?? 1)
         nozzle = s.printer.nozzleDiameter
-        let r = s.filament.diameter / 2
+        let r = fil.diameter / 2
         filamentArea = .pi * r * r
         lineW = s.resolvedLineWidth
         outerW = s.resolvedOuterWallLineWidth
@@ -93,12 +133,12 @@ struct Cfg {
     }
 
     func ePerMM(_ w: Double, _ h: Double) -> Double {
-        crossSection(w, h) / filamentArea * s.filament.flowRatio
+        crossSection(w, h) / filamentArea * flow
     }
 
     /// Bridges are extruded as free-hanging round threads the size of the nozzle.
     var bridgeEPerMM: Double {
-        .pi * nozzle * nozzle / 4 / filamentArea * s.filament.flowRatio
+        .pi * nozzle * nozzle / 4 / filamentArea * flow
     }
 
     func wallWidths(layer: Int) -> (outer: Double, inner: Double, infill: Double) {
@@ -118,14 +158,16 @@ struct Cfg {
         case .supportInterface: v = p.supportSpeed * 0.6
         case .skirtBrim: v = p.firstLayerSpeed
         case .ironing: v = p.ironingSpeed
+        case .gapFill: v = p.gapFillSpeed
+        case .wipeTower: v = p.sparseInfillSpeed
         case .travel, .retract, .unretract: v = p.travelSpeed
         }
         if layer == 0 && f.isExtrusion { v = Swift.min(v, p.firstLayerSpeed) }
         if f.isExtrusion {
             v = Swift.min(v, s.printer.maxPrintSpeed)
             let area = f == .bridge ? .pi * nozzle * nozzle / 4 : crossSection(width, height)
-            if area > 1e-9, s.filament.maxVolumetricSpeed > 0 {
-                v = Swift.min(v, s.filament.maxVolumetricSpeed / area)
+            if area > 1e-9, fil.maxVolumetricSpeed > 0 {
+                v = Swift.min(v, fil.maxVolumetricSpeed / area)
             }
         } else {
             v = Swift.min(v, s.printer.maxTravelSpeed)
@@ -170,25 +212,48 @@ struct SlicePipeline {
             throw SliceError.invalidSettings("the build volume is empty")
         }
         let visible = objects.filter { $0.isVisible && $0.mesh.triangleCount > 0 }
-        guard !visible.isEmpty else { throw SliceError.noObjects }
+        let models = visible.filter { $0.role == .model }
+        let helpers = visible.filter { $0.role != .model }
+        guard !models.isEmpty else { throw SliceError.noObjects }
 
         var warnings: [String] = []
         progress(SliceProgress(stage: "Preparing models", fraction: 0))
-        let meshes = parallelMap(visible.count) { visible[$0].worldMesh() }
+        let meshes = parallelMap(models.count) { models[$0].worldMesh() }
         let pr = settings.printer
         for (i, m) in meshes.enumerated() {
             let b = m.bounds
             let tol: Float = 0.05
             if b.min.x < -tol || b.min.y < -tol || b.max.x > Float(pr.bedWidth) + tol || b.max.y > Float(pr.bedDepth) + tol {
-                warnings.append("“\(visible[i].name)” extends beyond the print bed.")
+                warnings.append("“\(models[i].name)” extends beyond the print bed.")
             }
             if b.max.z > Float(pr.maxHeight) + tol {
-                warnings.append("“\(visible[i].name)” is taller than the printer's maximum height; it will be cut off at \(Int(pr.maxHeight)) mm.")
+                warnings.append("“\(models[i].name)” is taller than the printer's maximum height; it will be cut off at \(Int(pr.maxHeight)) mm.")
             }
             if b.min.z > 0.05 {
-                warnings.append("“\(visible[i].name)” floats \(String(format: "%.2f", b.min.z)) mm above the bed.")
+                warnings.append("“\(models[i].name)” floats \(String(format: "%.2f", b.min.z)) mm above the bed.")
             }
         }
+
+        // Parts: models grouped by filament slot and overrides. A plain single-material project is one part.
+        let slotCount = settings.filamentSlots.count
+        var parts: [Part] = []
+        var partOf = [Int](repeating: 0, count: models.count)
+        for (mi, obj) in models.enumerated() {
+            if obj.extruder >= slotCount || obj.extruder < 0 {
+                warnings.append("“\(obj.name)” uses filament slot \(obj.extruder + 1), which is not set up; it prints with slot 1.")
+            }
+            let tool = obj.extruder >= 0 && obj.extruder < slotCount ? obj.extruder : 0
+            if let k = parts.firstIndex(where: { $0.tool == tool && $0.overrides == obj.overrides }) {
+                parts[k].members.append(mi)
+                partOf[mi] = k
+            } else {
+                partOf[mi] = parts.count
+                parts.append(Part(members: [mi], tool: tool, overrides: obj.overrides,
+                                  cfg: Cfg(settings, tool: tool, overrides: obj.overrides)))
+            }
+        }
+        let partCount = parts.count
+        let cfgs = parts.map(\.cfg)
 
         let zs = LayerPlanner.plan(objects: meshes, settings: settings)
         guard !zs.isEmpty else { throw SliceError.nothingToPrint }
@@ -197,54 +262,122 @@ struct SlicePipeline {
 
         // 1 — cut meshes into loops
         progress(SliceProgress(stage: "Slicing models", fraction: 0.02))
-        var raw = [[Polygon]](repeating: [], count: n)
+        var raw = [[[Polygon]]](repeating: [[Polygon]](repeating: [], count: n), count: partCount)   // [part][layer]
         let sliceZs = zs.map { $0.sliceZ }
         for (mi, m) in meshes.enumerated() {
             let loops = MeshSlicer.slice(mesh: m, zs: sliceZs, isCancelled: isCancelled)
             try check()
-            for i in 0..<n where !loops[i].isEmpty { raw[i].append(contentsOf: loops[i]) }
+            let g = partOf[mi]
+            for i in 0..<n where !loops[i].isEmpty { raw[g][i].append(contentsOf: loops[i]) }
             progress(SliceProgress(stage: "Slicing models", fraction: 0.02 + 0.10 * Double(mi + 1) / Double(meshes.count)))
         }
 
-        // 2 — outlines and walls
+        // Helper volumes: modifiers, support blockers and enforcers.
+        var modifiers: [VolumeSlices] = []
+        var supportBlock: [Region]? = nil
+        var supportEnforce: [Region]? = nil
+        func merge(_ a: [Region]?, _ b: [Region]) -> [Region] {
+            guard let a else { return b }
+            return parallelMap(n) { a[$0].isEmpty ? b[$0] : (b[$0].isEmpty ? a[$0] : a[$0].union(b[$0])) }
+        }
+        for h in helpers {
+            let loops = MeshSlicer.slice(mesh: h.worldMesh(), zs: sliceZs, isCancelled: isCancelled)
+            try check()
+            let regions: [Region] = parallelMap(n) { loops[$0].isEmpty ? Region.empty : Region(polygons: loops[$0]).normalized() }
+            switch h.role {
+            case .model: break
+            case .modifier:
+                if h.overrides.infillDensity != nil || h.overrides.infillPattern != nil {
+                    modifiers.append(VolumeSlices(overrides: h.overrides, regions: regions))
+                }
+            case .supportBlocker: supportBlock = merge(supportBlock, regions)
+            case .supportEnforcer: supportEnforce = merge(supportEnforce, regions)
+            }
+        }
+        // Brush paint on the models adds to the blocker / enforcer regions and gives per-layer seam hints.
+        let painted = PaintProjection.project(models: models, zs: zs, isCancelled: isCancelled)
+        if let b = painted.supportBlock { supportBlock = merge(supportBlock, b) }
+        if let e = painted.supportEnforce { supportEnforce = merge(supportEnforce, e) }
+        try check()
+
+        // 2 — outlines and walls, per part. Later parts give way where parts overlap.
         let spiral = p.spiralVase
         let wallCounter = ProgressCounter(stage: "Generating walls", total: n, range: 0.12...0.30, report: progress)
         let rawBox = UncheckedBox(value: raw)
         let cancel = isCancelled
-        let geoms: [LayerGeom] = parallelMap(n) { i in
+        let layerGeoms: [[LayerGeom]] = parallelMap(n) { i in      // [layer][part]
             defer { wallCounter.tick() }
-            if cancel() { return LayerGeom() }
-            return Self.buildGeom(loops: rawBox.value[i], layer: i, height: zs[i].height, cfg: cfg,
-                                  spiralLayer: spiral && i >= p.bottomLayers)
+            if cancel() { return [LayerGeom](repeating: LayerGeom(), count: partCount) }
+            var out: [LayerGeom] = []
+            var taken = Region.empty
+            for g in 0..<partCount {
+                let geom = Self.buildGeom(loops: rawBox.value[g][i], layer: i, height: zs[i].height, cfg: cfgs[g],
+                                          spiralLayer: spiral && i >= cfgs[g].p.bottomLayers,
+                                          exclude: taken.isEmpty ? nil : taken)
+                if partCount > 1, !geom.outline.isEmpty { taken = taken.isEmpty ? geom.outline : taken.union(geom.outline) }
+                out.append(geom)
+            }
+            return out
         }
         try check()
         raw = []
-        guard geoms.contains(where: { !$0.outline.isEmpty }) else { throw SliceError.nothingToPrint }
+        let geomsByPart: [[LayerGeom]] = (0..<partCount).map { g in layerGeoms.map { $0[g] } }
+        // Everything printed on a layer, whatever part it belongs to: used for supports, adhesion,
+        // travel planning and for deciding what is covered from above and below.
+        let merged: [LayerGeom]
+        if partCount == 1 {
+            merged = geomsByPart[0]
+        } else {
+            let lgBox = UncheckedBox(value: layerGeoms)
+            merged = parallelMap(n) { i in
+                var u = Region.empty
+                for g in lgBox.value[i] where !g.outline.isEmpty { u = u.isEmpty ? g.outline : u.union(g.outline) }
+                var m = LayerGeom()
+                let polys = u.isEmpty ? [] : u.polygons(minArea: 0.01)
+                guard !polys.isEmpty else { return m }
+                m.outline = Region(polygons: polys)
+                m.outlinePolys = polys
+                m.islands = buildIslands(polys)
+                return m
+            }
+        }
+        guard merged.contains(where: { !$0.outline.isEmpty }) else { throw SliceError.nothingToPrint }
+        let cover = merged.map { $0.outline }
 
         // 3 — classify fill areas
-        let surfCounter = ProgressCounter(stage: "Detecting surfaces", total: n, range: 0.30...0.45, report: progress)
-        let geomBox = UncheckedBox(value: geoms)
-        let surfaces: [LayerSurfaces] = parallelMap(n) { i in
-            defer { surfCounter.tick() }
-            if cancel() { return LayerSurfaces() }
-            if spiral && i >= p.bottomLayers { return LayerSurfaces() }
-            return Self.classify(layer: i, geoms: geomBox.value, cfg: cfg)
+        let surfCounter = ProgressCounter(stage: "Detecting surfaces", total: n * partCount, range: 0.30...0.45, report: progress)
+        let coverBox = UncheckedBox(value: cover)
+        let modBox = UncheckedBox(value: modifiers)
+        var surfacesByPart: [[LayerSurfaces]] = []
+        for g in 0..<partCount {
+            let gb = UncheckedBox(value: geomsByPart[g])
+            let pcfg = cfgs[g]
+            let surf: [LayerSurfaces] = parallelMap(n) { i in
+                defer { surfCounter.tick() }
+                if cancel() { return LayerSurfaces() }
+                if spiral && i >= pcfg.p.bottomLayers { return LayerSurfaces() }
+                return Self.classify(layer: i, geoms: gb.value, cover: coverBox.value, cfg: pcfg, modifiers: modBox.value)
+            }
+            surfacesByPart.append(surf)
         }
         try check()
 
         // 4 — supports
         var support = [Region](repeating: .empty, count: n)
         var interface = [Region](repeating: .empty, count: n)
-        if p.supportEnabled && !spiral {
+        if (p.supportEnabled || supportEnforce != nil) && !spiral {
             progress(SliceProgress(stage: "Generating supports", fraction: 0.45))
-            (support, interface) = try SupportGenerator.generate(geoms: geoms, zs: zs, cfg: cfg, isCancelled: isCancelled) { f in
+            (support, interface) = try SupportGenerator.generate(geoms: merged, zs: zs, cfg: cfg,
+                                                                 block: supportBlock, enforce: supportEnforce,
+                                                                 enforcedOnly: !p.supportEnabled,
+                                                                 isCancelled: isCancelled) { f in
                 progress(SliceProgress(stage: "Generating supports", fraction: 0.45 + 0.10 * f))
             }
         } else if !spiral {
             // Cheap hint for the user: large unsupported areas well above the bed.
             var unsupported = 0.0
-            for i in 1..<Swift.max(1, n) where !surfaces[i].bottom.isEmpty {
-                unsupported += Self.steepOverhangArea(layer: i, geoms: geoms, height: zs[i].height)
+            for i in 1..<Swift.max(1, n) where surfacesByPart.contains(where: { !$0[i].bottom.isEmpty }) {
+                unsupported += Self.steepOverhangArea(layer: i, geoms: merged, height: zs[i].height)
                 if unsupported > 60 { break }
             }
             if unsupported > 60 {
@@ -254,28 +387,55 @@ struct SlicePipeline {
         try check()
 
         // 5 — tool paths per layer
-        let prelude = Self.adhesionPaths(first: geoms[0], support: support[0], height: zs[0].height, cfg: cfg)
+        let prelude = Self.adhesionPaths(first: merged[0], support: support[0], height: zs[0].height, cfg: cfg)
         let fillCounter = ProgressCounter(stage: "Generating infill", total: n, range: 0.55...0.85, report: progress)
-        let surfBox = UncheckedBox(value: surfaces)
+        let surfBox = UncheckedBox(value: surfacesByPart)
         let supBox = UncheckedBox(value: (support, interface))
+        let mergedBox = UncheckedBox(value: merged)
+        let partGeomBox = UncheckedBox(value: geomsByPart)
+        let seamBox = UncheckedBox(value: painted)
         var plans: [LayerPlan] = parallelMap(n) { i in
             defer { fillCounter.tick() }
-            if cancel() { return LayerPlan(index: i, z: zs[i].top, height: zs[i].height) }
-            return PathBuilder.build(layer: i, zs: zs, geoms: geomBox.value, surfaces: surfBox.value[i],
-                                     support: supBox.value.0[i], interface: supBox.value.1[i], cfg: cfg)
+            var plan = LayerPlan(index: i, z: zs[i].top, height: zs[i].height)
+            plan.zBottom = zs[i].bottom
+            plan.outlinePolys = mergedBox.value[i].outlinePolys
+            plan.spiral = spiral && i >= p.bottomLayers
+            if cancel() { return plan }
+            let sup = supBox.value.0[i]
+            if !sup.isEmpty {
+                plan.support = PathBuilder.supportPaths(layer: i, height: zs[i].height, support: sup,
+                                                        interface: supBox.value.1[i], cfg: cfg)
+            }
+            let belowPolys = i > 0 ? mergedBox.value[i - 1].outlinePolys : []
+            for g in 0..<partCount {
+                plan.islands.append(contentsOf: PathBuilder.islands(layer: i, zs: zs, geom: partGeomBox.value[g][i],
+                                                                    belowPolys: belowPolys, surfaces: surfBox.value[g][i],
+                                                                    cfg: cfgs[g]))
+            }
+            if let hints = seamBox.value.seamEnforce { plan.seamEnforce = hints[i] }
+            if let hints = seamBox.value.seamBlock { plan.seamBlock = hints[i] }
+            return plan
         }
         try check()
         plans[0].prelude = prelude
 
+        // Raft: extra layers under the print; everything above moves up.
+        if p.raftLayers > 0 && !spiral {
+            plans = Raft.apply(to: plans, first: merged[0], support: support[0], cfg: cfg)
+        }
+
         // 6 — ordering, travel, retraction, cooling, statistics
         progress(SliceProgress(stage: "Planning tool paths", fraction: 0.85))
         var planner = ToolPlanner(cfg: cfg)
+        // Multi-material: pick the starting slot and size the wipe tower from the finished plans.
+        warnings.append(contentsOf: planner.prepare(plans))
         var layers: [SlicedLayer] = []
-        layers.reserveCapacity(n)
-        for i in 0..<n {
+        let total = plans.count
+        layers.reserveCapacity(total)
+        for i in 0..<total {
             if i % 16 == 0 {
                 try check()
-                progress(SliceProgress(stage: "Planning tool paths", fraction: 0.85 + 0.13 * Double(i) / Double(n)))
+                progress(SliceProgress(stage: "Planning tool paths", fraction: 0.85 + 0.13 * Double(i) / Double(total)))
             }
             if let layer = planner.plan(plans[i]) { layers.append(layer) }
             plans[i] = LayerPlan(index: i, z: 0, height: 0)
@@ -289,11 +449,15 @@ struct SlicePipeline {
 
     // MARK: Stage 2
 
-    static func buildGeom(loops: [Polygon], layer: Int, height: Double, cfg: Cfg, spiralLayer: Bool) -> LayerGeom {
+    static func buildGeom(loops: [Polygon], layer: Int, height: Double, cfg: Cfg, spiralLayer: Bool,
+                          exclude: Region? = nil) -> LayerGeom {
         var g = LayerGeom()
         guard !loops.isEmpty else { return g }
         var outline = Region(polygons: loops).normalized()
-        if layer == 0 && cfg.p.elephantFootCompensation > 0 {
+        if let exclude { outline = outline.subtracting(exclude) }
+        if outline.isEmpty { return g }
+        // On a raft the first object layer is not squashed against the bed, so there is nothing to compensate.
+        if layer == 0 && cfg.p.elephantFootCompensation > 0 && !(cfg.p.raftLayers > 0 && !cfg.p.spiralVase) {
             let shrunk = outline.offset(-cfg.p.elephantFootCompensation)
             if !shrunk.isEmpty { outline = shrunk }
         }
@@ -310,13 +474,65 @@ struct SlicePipeline {
             g.inner = outline
             return g
         }
-        var region = outline.offset(-w.outer / 2)
+        // Thin walls and gap fill. With either on, a wall loop is only laid where its two sides would be
+        // at least `2 * minGap` apart (the region is opened by `minGap`); anything tighter is left to a
+        // single line of matching width instead of two overlapping passes. The switch is made where that
+        // single line would be about two nozzles wide, or two beads' worth if that is less.
+        let thin = cfg.p.thinWalls && !spiralLayer
+        let gaps = cfg.p.gapFill && !spiralLayer
+        let innerSpacing = cfg.spacing(w.inner, height)
+        let narrowW = Swift.min(w.outer, w.inner)
+        let narrowSpacing = cfg.spacing(narrowW, height)
+        let minGap = Swift.max(0.3 * narrowSpacing, (Swift.min(2 * cfg.nozzle, narrowW + narrowSpacing) - narrowW) / 2)
+        let gapWidthAdd = w.inner - innerSpacing
+        let gapMinFree = Swift.max(0.02, 0.2 * cfg.nozzle)
+        let gapMaxFree = innerSpacing + 2 * minGap
+        func grown(_ c: Region) -> Region { (c.isEmpty || c.area() < 1e-4) ? .empty : GapFill.grow(c, by: minGap) }
+        func wallContours(_ r: Region, _ width: Double) -> [GapFill.Contour] {
+            GapFill.contours(of: r, halfBead: width / 2, halfSpacing: cfg.spacing(width, height) / 2)
+        }
+        /// The current region shrunk by `minGap`, when it was made by opening.
+        var core: Region? = nil
+        var region: Region
+        if thin {
+            let c = outline.offset(-(w.outer / 2 + minGap))
+            core = c
+            region = grown(c)
+        } else {
+            region = outline.offset(-w.outer / 2)
+        }
+        /// Contours of the previous wall's region.
+        var prevContours: [GapFill.Contour] = (thin || gaps) ? wallContours(region, w.outer) : []
+        if thin {
+            var band: [GapFill.Contour] = []
+            for isl in g.islands {
+                band.append(GapFill.Contour(poly: isl.outer, sign: 1, halfBead: 0, halfSpacing: 0))
+                for hole in isl.holes { band.append(GapFill.Contour(poly: hole, sign: 1, halfBead: 0, halfSpacing: 0)) }
+            }
+            g.gapLines += GapFill.lines(band: band, stops: GapFill.flipped(prevContours), widthAdd: 0,
+                                        minFree: 0.35 * cfg.nozzle, maxFree: w.outer + 2 * minGap,
+                                        minWidth: 0.5 * cfg.nozzle, minLength: 0.6).lines
+        }
         var lastW = w.outer
         for d in 0..<count {
             if d > 0 {
                 let prevW = d == 1 ? w.outer : w.inner
-                let step = (cfg.spacing(prevW, height) + cfg.spacing(w.inner, height)) / 2
-                region = region.offset(-step)
+                let step = (cfg.spacing(prevW, height) + innerSpacing) / 2
+                if gaps {
+                    let c = core?.offset(-step) ?? region.offset(-(step + minGap))
+                    core = c
+                    region = grown(c)
+                    // Slivers between the previous wall and this one (or between the previous wall's own
+                    // sides, where this one does not fit).
+                    let cur = wallContours(region, w.inner)
+                    g.gapLines += GapFill.lines(band: prevContours + GapFill.flipped(cur), widthAdd: gapWidthAdd,
+                                                minFree: gapMinFree, maxFree: gapMaxFree,
+                                                minWidth: 0, minLength: 1.0).lines
+                    prevContours = cur
+                } else {
+                    region = region.offset(-step)
+                    core = nil
+                }
                 lastW = w.inner
             }
             if region.isEmpty { break }
@@ -326,14 +542,29 @@ struct SlicePipeline {
         }
         if !spiralLayer && !region.isEmpty && g.walls.count == count {
             let overlap = Swift.max(0, Swift.min(0.5, cfg.p.infillOverlap / 100)) * w.infill
-            g.inner = region.offset(-(lastW / 2 - overlap))
+            var fillBase = region
+            if gaps {
+                // Channels inside the innermost wall that are too narrow for another loop: one line each,
+                // and no infill there.
+                // Tighter channels still get no infill: the strip left for it is thinner than a line.
+                let r = GapFill.lines(band: prevContours, widthAdd: gapWidthAdd, minFree: gapMinFree, maxFree: gapMaxFree,
+                                      minWidth: 0, minLength: 1.0, trimOpenEnds: true, wantCover: true,
+                                      coverMinFree: 2 * (lastW / 2 - overlap) - cfg.spacing(lastW, height))
+                g.gapLines += r.lines
+                if !r.cover.isEmpty { fillBase = region.subtracting(r.cover) }
+            }
+            g.inner = fillBase.offset(-(lastW / 2 - overlap))
         }
         return g
     }
 
     // MARK: Stage 3
 
-    static func classify(layer i: Int, geoms: [LayerGeom], cfg: Cfg) -> LayerSurfaces {
+    /// - Parameters:
+    ///   - geoms: this part's geometry per layer.
+    ///   - cover: outline of everything printed per layer (all parts), which decides what is exposed.
+    static func classify(layer i: Int, geoms: [LayerGeom], cover: [Region], cfg: Cfg,
+                         modifiers: [VolumeSlices] = []) -> LayerSurfaces {
         var out = LayerSurfaces()
         let inner = geoms[i].inner
         if inner.isEmpty { return out }
@@ -352,65 +583,83 @@ struct SlicePipeline {
 
         // Exposed downward (first layer, bridges, overhang undersides).
         if p.bottomLayers > 0 {
-            out.bottom = i == 0 ? inner : cleaned(inner.subtracting(geoms[i - 1].outline), expand: w * 1.5)
+            out.bottom = i == 0 ? inner : cleaned(inner.subtracting(cover[i - 1]), expand: w * 1.5)
         }
         // Exposed upward.
         if p.topLayers > 0 {
-            let top = i + 1 < n ? cleaned(inner.subtracting(geoms[i + 1].outline), expand: w) : inner
+            let top = i + 1 < n ? cleaned(inner.subtracting(cover[i + 1]), expand: w) : inner
             out.top = top.subtracting(out.bottom)
         }
+        // `core` is the interior left once the skins are taken out.
+        var core: Region
         if density >= 99.9 {
-            out.solid = inner.subtracting(out.top).subtracting(out.bottom)
-            return out
-        }
-        // Shell: anything not covered by `topLayers` layers above and `bottomLayers` layers below.
-        // `nil` stands for "fully covered".
-        var capUp: Region? = nil
-        if p.topLayers > 0 {
-            var c: Region? = nil
-            for k in 1...p.topLayers {
-                if i + k >= n {
-                    c = .empty
-                    break
+            core = inner.subtracting(out.top).subtracting(out.bottom)
+        } else {
+            // Shell: anything not covered by `topLayers` layers above and `bottomLayers` layers below.
+            // `nil` stands for "fully covered".
+            var capUp: Region? = nil
+            if p.topLayers > 0 {
+                var c: Region? = nil
+                for k in 1...p.topLayers {
+                    if i + k >= n {
+                        c = .empty
+                        break
+                    }
+                    c = c == nil ? cover[i + k] : c!.intersection(cover[i + k])
+                    if c!.isEmpty { break }
                 }
-                c = c == nil ? geoms[i + k].outline : c!.intersection(geoms[i + k].outline)
-                if c!.isEmpty { break }
+                capUp = c
             }
-            capUp = c
-        }
-        var capDown: Region? = nil
-        if p.bottomLayers > 0 {
-            var c: Region? = nil
-            for k in 1...p.bottomLayers {
-                if i - k < 0 {
-                    c = .empty
-                    break
+            var capDown: Region? = nil
+            if p.bottomLayers > 0 {
+                var c: Region? = nil
+                for k in 1...p.bottomLayers {
+                    if i - k < 0 {
+                        c = .empty
+                        break
+                    }
+                    c = c == nil ? cover[i - k] : c!.intersection(cover[i - k])
+                    if c!.isEmpty { break }
                 }
-                c = c == nil ? geoms[i - k].outline : c!.intersection(geoms[i - k].outline)
-                if c!.isEmpty { break }
+                capDown = c
             }
-            capDown = c
+            let covered: Region?
+            switch (capUp, capDown) {
+            case (nil, nil): covered = nil
+            case (let a?, nil): covered = a
+            case (nil, let b?): covered = b
+            case (let a?, let b?): covered = a.intersection(b)
+            }
+            var shell = Region.empty
+            if let covered {
+                shell = cleaned(inner.subtracting(covered), expand: w)
+            }
+            if !shell.isEmpty {
+                out.solid = shell.subtracting(out.top).subtracting(out.bottom)
+            }
+            core = inner
+            if !shell.isEmpty { core = core.subtracting(shell) }
+            if !out.top.isEmpty { core = core.subtracting(out.top) }
+            if !out.bottom.isEmpty { core = core.subtracting(out.bottom) }
         }
-        let covered: Region?
-        switch (capUp, capDown) {
-        case (nil, nil): covered = nil
-        case (let a?, nil): covered = a
-        case (nil, let b?): covered = b
-        case (let a?, let b?): covered = a.intersection(b)
+
+        // Modifier volumes take their share of the interior, first one listed wins.
+        for m in modifiers where i < m.regions.count && !m.regions[i].isEmpty && !core.isEmpty {
+            let zone = core.intersection(m.regions[i])
+            if zone.isEmpty || zone.area() < 0.2 { continue }
+            core = core.subtracting(zone)
+            let d = m.overrides.infillDensity ?? density
+            if d >= 99.9 {
+                out.solid = out.solid.isEmpty ? zone : out.solid.union(zone)
+            } else if d > 0.01 {
+                out.zones.append(FillZone(region: zone, density: d, pattern: m.overrides.infillPattern ?? p.infillPattern))
+            }
         }
-        var shell = Region.empty
-        if let covered {
-            shell = cleaned(inner.subtracting(covered), expand: w)
-        }
-        if !shell.isEmpty {
-            out.solid = shell.subtracting(out.top).subtracting(out.bottom)
-        }
-        if density > 0.01 {
-            var sparse = inner
-            if !shell.isEmpty { sparse = sparse.subtracting(shell) }
-            if !out.top.isEmpty { sparse = sparse.subtracting(out.top) }
-            if !out.bottom.isEmpty { sparse = sparse.subtracting(out.bottom) }
-            out.sparse = sparse
+
+        if density >= 99.9 {
+            out.solid = out.solid.isEmpty ? core : out.solid.union(core)
+        } else if density > 0.01 {
+            out.sparse = core
         }
         return out
     }

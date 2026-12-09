@@ -6,6 +6,7 @@ import simd
 import SliceEngine
 import SliceIO
 import SliceKit
+import SliceNet
 import SliceProfiles
 import SliceRender
 
@@ -80,6 +81,45 @@ final class AppState: ObservableObject {
 
     @Published var alert: AlertInfo?
 
+    // MARK: Network printing (logic in AppState+Network.swift)
+
+    @Published var printHost: PrintHostConfig = AppState.storedPrintHost() {
+        didSet { if printHost != oldValue { persistPrintHost() } }
+    }
+
+    // MARK: Project file (logic in AppState+Document.swift)
+
+    @Published var document = DocumentState(recents: AppState.storedRecentDocuments()) {
+        didSet { documentStateDidChange(from: oldValue) }
+    }
+
+    // MARK: Paint tools (logic in AppState+Paint.swift)
+
+    @Published var paintTool: PaintTool = .off {
+        didSet { if paintTool != oldValue { paintSettingsDidChange(); syncObjects() } }
+    }
+    @Published var paintMark: MeshPaint.Mark = .enforce {
+        didSet { if paintMark != oldValue { paintSettingsDidChange() } }
+    }
+    /// Brush radius in millimetres.
+    @Published var paintBrushRadius: Double = 3 {
+        didSet { if paintBrushRadius != oldValue { paintSettingsDidChange() } }
+    }
+    /// Document as it was when the current brush stroke began (nil between strokes).
+    var paintStrokeSnapshot: ProjectModel?
+
+    /// Changes the document mid-gesture without an undo step or a re-slice; finish with `commitTransientEdit`.
+    func applyTransientEdit(_ body: (inout ProjectModel) -> Void) {
+        body(&project)
+        syncObjects()
+    }
+
+    /// Ends a run of `applyTransientEdit` calls: one undo step back to `snapshot`, then the usual refresh.
+    func commitTransientEdit(from snapshot: ProjectModel, actionName: String) {
+        registerUndo(restoring: snapshot, selection: selection, actionName: actionName)
+        documentDidChange(objects: true, settings: false)
+    }
+
     // MARK: Collaborators
 
     let viewport = ViewportController()
@@ -129,9 +169,11 @@ final class AppState: ObservableObject {
         ])
         var settings = ProfileLibrary.defaultSettings
         if let data = defaults.data(forKey: Keys.settings),
-           let saved = try? JSONDecoder().decode(PrintSettings.self, from: data) {
+           let saved = PrintSettings.decodeLenient(data, defaults: settings) {
             settings = saved
         }
+        // A calibration sweep belongs to the plate it was set up for, not to the next launch.
+        settings.process.calibration = .none
         project = ProjectModel(objects: [], settings: settings)
         showOverhangs = defaults.bool(forKey: Keys.showOverhangs)
         showAdvancedSettings = defaults.bool(forKey: Keys.showAdvanced)
@@ -143,6 +185,9 @@ final class AppState: ObservableObject {
         }
         viewport.onMoveSelection = { [weak self] delta, finished in
             self?.handleViewportMove(delta: delta, finished: finished)
+        }
+        viewport.onPaint = { [weak self] event in
+            self?.handlePaintEvent(event)
         }
         syncBed()
         syncObjects()
@@ -165,7 +210,7 @@ final class AppState: ObservableObject {
     }
 
     var hasPrintableObjects: Bool {
-        project.objects.contains { $0.isVisible }
+        project.objects.contains { $0.isVisible && $0.role.isPrinted }
     }
 
     var canExportGCode: Bool {
@@ -206,6 +251,8 @@ final class AppState: ObservableObject {
     }
 
     func isInsideBuildVolume(_ object: SceneObject) -> Bool {
+        // Helper volumes are never printed, so reaching past the build volume is not a problem.
+        guard object.role.isPrinted else { return true }
         let b = worldBounds(of: object)
         guard !b.isEmpty else { return true }
         let p = project.settings.printer
@@ -247,7 +294,8 @@ final class AppState: ObservableObject {
         for (x, y) in zip(a, b) {
             if x.id != y.id || x.mesh !== y.mesh || x.position != y.position
                 || x.rotation.vector != y.rotation.vector || x.scale != y.scale
-                || x.isVisible != y.isVisible || x.name != y.name || x.colorHex != y.colorHex {
+                || x.isVisible != y.isVisible || x.name != y.name || x.colorHex != y.colorHex
+                || x.role != y.role || x.extruder != y.extruder || x.overrides != y.overrides || x.paint != y.paint {
                 return false
             }
         }
@@ -279,6 +327,7 @@ final class AppState: ObservableObject {
 
     private func documentDidChange(objects: Bool, settings: Bool) {
         documentRevision &+= 1
+        noteDocumentEdited()
         isSliceCurrent = false
         stopPlayback()
         if settings {
@@ -298,6 +347,26 @@ final class AppState: ObservableObject {
         } else if autoSlice && (mode == .preview || (settings && sliceResult != nil)) {
             scheduleSlice()
         }
+    }
+
+    /// Replaces the whole document (New / Open). Clears the undo history; not undoable.
+    func replaceProject(with new: ProjectModel) {
+        cancelSlice()
+        clearSliceResult()
+        undoManager?.removeAllActions()
+        dragOrigin = nil
+        dragSnapshot = nil
+        if mode != .prepare { mode = .prepare }
+        project = new
+        selection = []
+        pruneSelection()
+        documentDidChange(objects: true, settings: true)
+        viewport.frameAll(objectsOnly: false, animated: true)
+    }
+
+    /// Shows or clears the progress banner for work done outside this file.
+    func setBusyMessage(_ message: String?) {
+        busyMessage = message
     }
 
     private func persistSettings() {
@@ -321,12 +390,19 @@ final class AppState: ObservableObject {
 
     private func syncObjects() {
         let filament = HexColor.linear(project.settings.filament.colorHex)
+        // While painting, models go neutral so the paint colours read clearly on any filament colour.
+        let painting = isPaintActive
+        let neutral = HexColor.linear("#C9CBD1")
         let objects = project.objects.filter(\.isVisible).map { o in
             RenderObject(id: o.id, mesh: o.mesh, transform: o.transform,
-                         color: o.colorHex.map { HexColor.linear($0, fallback: filament) } ?? filament,
+                         color: painting && o.role == .model ? neutral
+                             : HexColor.linear(displayColorHex(for: o), fallback: filament),
                          isSelected: selection.contains(o.id),
-                         isOutOfBounds: !isInsideBuildVolume(o))
+                         // Helper volumes are not printed, so they may reach outside the build volume.
+                         isOutOfBounds: o.role.isPrinted && !isInsideBuildVolume(o),
+                         role: o.role, paint: o.paint)
         }
+        viewport.setToolColors(project.settings.filamentSlots.map { HexColor.linear($0.colorHex) })
         viewport.setObjects(objects)
     }
 
@@ -340,6 +416,7 @@ final class AppState: ObservableObject {
 
     private func modeDidChange() {
         viewport.setMode(mode)
+        if paintTool != .off { syncObjects() }
         stopPlayback()
         if mode == .preview && !isSliceCurrent && !isSlicing && hasPrintableObjects {
             startSlice(switchToPreview: false)
@@ -646,7 +723,11 @@ final class AppState: ObservableObject {
     }
 
     func resetAllSettings() {
-        edit("Reset All Settings") { $0.settings = ProfileLibrary.defaultSettings }
+        edit("Reset All Settings") { model in
+            model.settings = ProfileLibrary.defaultSettings
+            // The extra filament slots are gone, so everything prints from slot 1 again.
+            for i in model.objects.indices { model.objects[i].extruder = 0 }
+        }
         viewport.frameAll(objectsOnly: false, animated: true)
     }
 

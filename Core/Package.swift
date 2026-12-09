@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "SliceEngine", targets: ["SliceEngine"]),
         .library(name: "SliceRender", targets: ["SliceRender"]),
         .library(name: "SliceMCP", targets: ["SliceMCP"]),
+        .library(name: "SliceNet", targets: ["SliceNet"]),
         .executable(name: "macslice", targets: ["macslice"]),
     ],
     targets: [
@@ -19,6 +20,7 @@ let package = Package(
         .target(name: "SliceProfiles", dependencies: ["SliceKit"]),
         .target(name: "SliceEngine", dependencies: ["SliceKit"]),
         .target(name: "SliceRender", dependencies: ["SliceKit"]),
+        .target(name: "SliceNet", dependencies: ["SliceKit"]),
         .target(name: "SliceMCP", dependencies: ["SliceKit", "SliceIO", "SliceProfiles", "SliceEngine"]),
         .executableTarget(name: "macslice", dependencies: ["SliceKit", "SliceIO", "SliceProfiles", "SliceEngine", "SliceMCP"]),
         .testTarget(name: "SliceIOTests", dependencies: ["SliceIO"]),
@@ -26,5 +28,6 @@ let package = Package(
         .testTarget(name: "SliceEngineTests", dependencies: ["SliceEngine", "SliceIO", "SliceProfiles"]),
         .testTarget(name: "SliceMCPTests", dependencies: ["SliceMCP"]),
         .testTarget(name: "SliceRenderTests", dependencies: ["SliceRender"]),
+        .testTarget(name: "SliceNetTests", dependencies: ["SliceNet"]),
     ]
 )

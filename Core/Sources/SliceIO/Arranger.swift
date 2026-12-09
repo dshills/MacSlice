@@ -207,6 +207,10 @@ public extension ProjectModel {
         var copy = SceneObject(name: ProjectModel.copyName(original.name), mesh: original.mesh,
                                position: original.position, rotation: original.rotation, scale: original.scale,
                                isVisible: original.isVisible, colorHex: original.colorHex)
+        copy.role = original.role
+        copy.extruder = original.extruder
+        copy.overrides = original.overrides
+        copy.paint = original.paint
         let b = original.worldBounds()
         let spot = freeSpot(width: b.size.x, depth: b.size.y, near: SIMD2(b.center.x, b.center.y), excluding: nil)
         copy.position.x += spot.x - b.center.x

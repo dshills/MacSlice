@@ -16,6 +16,42 @@ private func tier(id: String, name: String, layer: Double, firstLayer: Double,
     return p
 }
 
+/// Print profile for the Original Prusa MK3S family, from Prusa's "@MK3" PrusaSlicer profiles.
+private func mk3s(id: String, name: String, layer: Double, top: Int, bottom: Int,
+                  outerWall: Double, innerWall: Double, sparse: Double, pattern: InfillPattern,
+                  width: Double = 0.45, outerWidth: Double = 0.45, support: Double = 50) -> ProcessProfile {
+    var p = ProcessProfile(id: id, name: name)
+    p.layerHeight = layer
+    p.firstLayerHeight = 0.2
+    p.lineWidth = width
+    p.outerWallLineWidth = outerWidth
+    p.infillLineWidth = width
+    p.firstLayerLineWidth = 0.42
+    p.wallCount = 2
+    p.topLayers = top
+    p.bottomLayers = bottom
+    p.infillDensity = 15
+    p.infillPattern = pattern
+    p.infillOverlap = 15
+    p.elephantFootCompensation = 0.2
+    p.firstLayerSpeed = 20
+    p.outerWallSpeed = outerWall
+    p.innerWallSpeed = innerWall
+    p.sparseInfillSpeed = sparse
+    p.solidInfillSpeed = 80
+    p.topSurfaceSpeed = 40
+    p.bridgeSpeed = 25
+    p.supportSpeed = support
+    p.travelSpeed = 180
+    p.defaultAcceleration = 1000
+    p.outerWallAcceleration = 800
+    p.firstLayerAcceleration = 800
+    p.travelAcceleration = 1000
+    p.skirtLoops = 1
+    p.skirtDistance = 2
+    return p
+}
+
 extension ProfileLibrary {
     static func buildProcesses() -> [ProcessProfile] {
         // Default first.
@@ -90,6 +126,16 @@ extension ProfileLibrary {
         adaptive.topLayers = 6
         adaptive.bottomLayers = 5
 
-        return [standard, ultraFine, fine, optimal, draft, extraDraft, strength, speed, supports, vase, adaptive]
+        // Original Prusa MK3S / MK3S+ (Prusa's 0.15mm QUALITY, 0.20mm QUALITY and 0.30mm DRAFT @MK3).
+        let mk3sFine = mk3s(id: "mk3s-quality-015", name: "0.15 mm Quality @MK3S", layer: 0.15, top: 6, bottom: 5,
+                            outerWall: 25, innerWall: 45, sparse: 80, pattern: .grid)
+        let mk3sQuality = mk3s(id: "mk3s-quality-020", name: "0.20 mm Quality @MK3S", layer: 0.20, top: 5, bottom: 4,
+                               outerWall: 25, innerWall: 45, sparse: 80, pattern: .gyroid)
+        let mk3sDraft = mk3s(id: "mk3s-draft-030", name: "0.30 mm Draft @MK3S", layer: 0.30, top: 4, bottom: 3,
+                             outerWall: 35, innerWall: 50, sparse: 85, pattern: .grid,
+                             width: 0.5, outerWidth: 0.6, support: 45)
+
+        return [standard, ultraFine, fine, optimal, draft, extraDraft, strength, speed, supports, vase, adaptive,
+                mk3sFine, mk3sQuality, mk3sDraft]
     }
 }

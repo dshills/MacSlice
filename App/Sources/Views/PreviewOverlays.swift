@@ -63,6 +63,10 @@ private struct LegendCard: View {
                 Divider()
                 if state.colorMode == .feature {
                     featureList
+                } else if state.colorMode == .filament {
+                    FilamentLegend(result: result)
+                    Divider()
+                    travelToggles
                 } else {
                     ScalarLegend(mode: state.colorMode, range: viewport.scalarRange)
                     Divider()
@@ -73,8 +77,9 @@ private struct LegendCard: View {
     }
 
     private var presentFeatures: [FeatureType] {
-        FeatureType.allCases.filter { f in
-            f.isExtrusion && (result.stats.perFeature[f]?.pathLength ?? 0) > 0
+        // Walls first, helpers (support, skirt, wipe tower) last; travel and retractions have their own rows.
+        ToolpathPalette.legendOrder.filter { f in
+            (result.stats.perFeature[f]?.pathLength ?? 0) > 0
         }
     }
 
@@ -202,7 +207,73 @@ private struct ScalarLegend: View {
         case .layerHeight, .lineWidth: return "\(Fmt.number(Double(v), decimals: 2)) mm"
         case .fan: return "\(Fmt.number(Double(v), decimals: 0))%"
         case .flow: return "\(Fmt.number(Double(v), decimals: 1)) mm³/s"
-        case .feature: return ""
+        case .feature, .filament: return ""
+        }
+    }
+}
+
+/// Legend for the "Filament" colour mode: one row per filament slot the print uses.
+private struct FilamentLegend: View {
+    @EnvironmentObject private var state: AppState
+    let result: SliceResult
+
+    private struct Row: Identifiable {
+        let id: Int
+        let name: String
+        let color: Color
+        let length: Double
+        let grams: Double
+    }
+
+    private var rows: [Row] {
+        // Colours follow the current filament slots, like the 3D view; usage comes from the slice.
+        let slots = state.project.settings.filamentSlots
+        let lengths = result.stats.filamentLengthByTool
+        let weights = result.stats.filamentWeightByTool
+        let fallback = ToolpathPalette.defaultToolColors
+        let count = max(lengths.count, 1)
+        return (0..<count).compactMap { i in
+            let length = i < lengths.count ? lengths[i] : result.stats.filamentLength
+            guard length > 0 || count == 1 else { return nil }
+            let color = i < slots.count ? Color(hex: slots[i].colorHex) : Color(srgb: fallback[i % fallback.count])
+            return Row(id: i, name: i < slots.count ? slots[i].name : "Filament \(i + 1)", color: color,
+                       length: length, grams: i < weights.count ? weights[i] : result.stats.filamentWeight)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(rows) { row in
+                HStack(spacing: 7) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(row.color)
+                        .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(.primary.opacity(0.25), lineWidth: 1))
+                        .frame(width: 12, height: 12)
+                    Text("\(row.id + 1) · \(row.name)")
+                        .font(.callout)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(Fmt.weight(grams: row.grams))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                    Text(Fmt.filamentLength(mm: row.length))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 48, alignment: .trailing)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            if result.stats.toolChangeCount > 0 {
+                HStack {
+                    Text("Filament changes")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(result.stats.toolChangeCount)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }
@@ -234,6 +305,7 @@ private struct ResultsCard: View {
                 Divider()
                 statRow("Filament", symbol: "circle.dotted",
                         value: "\(Fmt.filamentLength(mm: result.stats.filamentLength)) · \(Fmt.weight(grams: result.stats.filamentWeight))")
+                FilamentUsageView(stats: result.stats)
                 statRow("Cost", symbol: "tag", value: Fmt.cost(result.stats.cost))
                 statRow("Layers", symbol: "square.3.layers.3d", value: "\(result.stats.layerCount)")
                 statRow("Height", symbol: "arrow.up.and.down", value: "\(Fmt.number(result.stats.maxZ, decimals: 2)) mm")

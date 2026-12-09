@@ -77,10 +77,12 @@ enum Describe {
         let b = o.worldBounds()
         var e = o.eulerDegrees
         for i in 0..<3 where abs(e[i]) < 1e-3 { e[i] = 0 }
-        return [
+        var out: [String: Any] = [
             "id": o.id.uuidString,
             "index": index + 1,
             "name": o.name,
+            "role": roleName(o.role),
+            "filament_slot": o.extruder + 1,
             "size_mm": JSON.array(b.size),
             "position_mm": JSON.array(o.position),
             "bounds_min_mm": JSON.array(b.isEmpty ? .zero : b.min),
@@ -91,6 +93,73 @@ enum Describe {
             "within_build_volume": model.isWithinBuildVolume(o),
             "triangle_count": o.mesh.triangleCount,
         ]
+        if !o.overrides.isEmpty { out["overrides"] = ObjectProperties.describe(o.overrides) }
+        if !o.paint.isEmpty {
+            out["painted"] = ["supports": o.paint.hasSupportPaint, "seam": o.paint.hasSeamPaint]
+        }
+        return out
+    }
+
+    /// API spelling of an object role (snake_case).
+    static func roleName(_ role: ObjectRole) -> String {
+        switch role {
+        case .model: return "model"
+        case .modifier: return "modifier"
+        case .supportBlocker: return "support_blocker"
+        case .supportEnforcer: return "support_enforcer"
+        }
+    }
+
+    static let roleNames = ObjectRole.allCases.map(roleName)
+
+    static func role(named raw: String) -> ObjectRole? {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        return ObjectRole.allCases.first { $0.rawValue.lowercased() == key }
+    }
+
+    /// Every filament slot (1-based) with the objects printed from it.
+    static func filamentSlots(_ model: ProjectModel) -> [[String: Any]] {
+        model.settings.filamentSlots.enumerated().map { i, f -> [String: Any] in
+            var d = filament(f)
+            d["slot"] = i + 1
+            d["color"] = f.colorHex
+            d["object_count"] = model.objects.filter { $0.role.isPrinted && $0.extruder == i }.count
+            return d
+        }
+    }
+
+    /// The calibration sweep configured in a process profile, band by band, or nil when it is off.
+    static func calibration(_ p: ProcessProfile, height: Double) -> [String: Any]? {
+        guard p.calibration != .none, p.calibrationBandHeight > 0 else { return nil }
+        let unit: String, parameter: String
+        switch p.calibration {
+        case .temperatureTower: unit = "°C"; parameter = "nozzle temperature"
+        case .pressureAdvanceTower: unit = ""; parameter = "pressure advance"
+        case .retractionTower: unit = "mm"; parameter = "retraction length"
+        case .flowTower: unit = "mm³/s"; parameter = "volumetric flow"
+        case .none: unit = ""; parameter = ""
+        }
+        let count = max(1, min(200, Int((max(height, 0.01) / p.calibrationBandHeight).rounded(.up))))
+        let bands = (0..<count).map { k -> [String: Any] in
+            [
+                "band": k + 1,
+                "z_from_mm": JSON.round(Double(k) * p.calibrationBandHeight, 2),
+                "z_to_mm": JSON.round(min(Double(k + 1) * p.calibrationBandHeight, max(height, 0.01)), 2),
+                "value": JSON.round(p.calibrationStart + Double(k) * p.calibrationStep, 4),
+            ]
+        }
+        var out: [String: Any] = [
+            "mode": p.calibration.rawValue,
+            "parameter": parameter,
+            "start": JSON.round(p.calibrationStart, 4),
+            "step_per_band": JSON.round(p.calibrationStep, 4),
+            "band_height_mm": JSON.round(p.calibrationBandHeight, 3),
+            "bands": bands,
+        ]
+        if !unit.isEmpty { out["unit"] = unit }
+        return out
     }
 
     static func objects(_ model: ProjectModel) -> [[String: Any]] {
@@ -147,6 +216,23 @@ enum Describe {
             "layer_count": s.layerCount,
             "max_z_mm": JSON.round(s.maxZ, 2),
         ]
+        // Multi-material: usage per filament slot (1-based) and how often the slot changes.
+        let slots = result.settings.filamentSlots
+        if slots.count > 1 || s.toolChangeCount > 0 {
+            out["tool_change_count"] = s.toolChangeCount
+            out["per_slot"] = slots.enumerated().map { i, f -> [String: Any] in
+                let mm = i < s.filamentLengthByTool.count ? s.filamentLengthByTool[i] : 0
+                let grams = i < s.filamentWeightByTool.count ? s.filamentWeightByTool[i] : 0
+                return [
+                    "slot": i + 1,
+                    "filament": f.name,
+                    "filament_m": JSON.round(mm / 1000, 2),
+                    "filament_g": JSON.round(grams, 1),
+                    "cost": JSON.round(grams / 1000 * f.costPerKg, 2),
+                ]
+            }
+        }
+        if let cal = calibration(result.settings.process, height: Double(s.maxZ)) { out["calibration"] = cal }
         guard detailed else { return out }
         out["travel_m"] = JSON.round(s.travelDistance / 1000, 2)
         out["retraction_count"] = s.retractionCount

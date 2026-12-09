@@ -29,6 +29,13 @@ struct ViewportContainer: View {
             StatusHUD()
                 .padding(.top, 14)
         }
+        .overlay(alignment: .topLeading) {
+            if state.isPaintActive {
+                PaintPanel()
+                    .padding(14)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+        }
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -42,6 +49,7 @@ struct ViewportContainer: View {
             handleDrop(providers)
         }
         .animation(.easeInOut(duration: 0.18), value: state.mode)
+        .animation(.easeInOut(duration: 0.18), value: state.paintTool)
         .animation(.easeInOut(duration: 0.18), value: state.project.objects.isEmpty)
     }
 
@@ -243,5 +251,150 @@ private struct StatusHUD: View {
         .animation(.easeInOut(duration: 0.2), value: state.busyMessage)
         .animation(.easeInOut(duration: 0.2), value: state.sliceError)
         .animation(.easeInOut(duration: 0.2), value: state.isSliceCurrent)
+    }
+}
+
+// MARK: - Paint tools
+
+/// Toolbar control choosing the paint tool: Off / Paint Supports / Paint Seam.
+struct PaintToolbarMenu: View {
+    @ObservedObject var state: AppState
+
+    var body: some View {
+        Menu {
+            Picker("Paint", selection: $state.paintTool) {
+                ForEach(PaintTool.allCases) { tool in
+                    Label(tool.menuTitle, systemImage: tool.symbol).tag(tool)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            Label("Paint", systemImage: state.paintTool == .off ? "paintbrush.pointed" : "paintbrush.pointed.fill")
+        }
+        .help("Paint where supports go, or where the seam goes, directly onto a model")
+        .disabled(state.mode != .prepare || (!state.hasPaintableObjects && state.paintTool == .off))
+    }
+}
+
+/// Floating brush controls shown in Prepare mode while a paint tool is active.
+private struct PaintPanel: View {
+    @EnvironmentObject private var state: AppState
+
+    private static let marks: [MeshPaint.Mark] = [.enforce, .block, .none]
+
+    var body: some View {
+        let tool = state.paintTool
+        GlassPanel(cornerRadius: 12, padding: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "paintbrush.pointed.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(tool.menuTitle)
+                        .font(.headline)
+                    Spacer(minLength: 8)
+                    Button {
+                        state.paintTool = .off
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop painting")
+                    .accessibilityLabel("Stop painting")
+                }
+
+                Picker("Tool", selection: $state.paintTool) {
+                    Text("Supports").tag(PaintTool.supports)
+                    Text("Seam").tag(PaintTool.seam)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                HStack(spacing: 6) {
+                    ForEach(Self.marks, id: \.rawValue) { mark in
+                        MarkButton(title: tool.title(for: mark),
+                                   color: swatch(tool, mark),
+                                   isErase: mark == .none,
+                                   isOn: state.paintMark == mark,
+                                   help: tool.help(for: mark)) {
+                            state.paintMark = mark
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Brush size")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(Fmt.number(state.paintBrushRadius * 2, decimals: 1)) mm")
+                            .font(.callout.monospacedDigit())
+                    }
+                    Slider(value: $state.paintBrushRadius, in: AppState.paintBrushRadiusRange)
+                        .controlSize(.small)
+                        .accessibilityLabel("Brush radius")
+                }
+
+                HStack {
+                    Button("Clear All") { state.clearPaint() }
+                        .controlSize(.small)
+                        .disabled(!state.hasPaintOnActiveLayer)
+                        .help(tool == .seam ? "Remove all seam paint from every object" : "Remove all support paint from every object")
+                    Spacer()
+                }
+
+                Text("Drag on a model to paint. To orbit, right-drag, scroll with two fingers, or drag empty space.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(width: 228)
+        }
+    }
+
+    private func swatch(_ tool: PaintTool, _ mark: MeshPaint.Mark) -> Color {
+        Color(srgb: PaintPalette.color(layer: tool.layer ?? .support, mark: mark))
+    }
+}
+
+private struct MarkButton: View {
+    let title: String
+    let color: Color
+    let isErase: Bool
+    let isOn: Bool
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if isErase {
+                    Image(systemName: "eraser")
+                        .font(.caption)
+                } else {
+                    Circle()
+                        .fill(color)
+                        .frame(width: 9, height: 9)
+                }
+                Text(title)
+                    .font(.callout)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .background(isOn ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(isOn ? Color.accentColor : Color.clear, lineWidth: 1.5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }

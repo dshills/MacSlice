@@ -302,6 +302,12 @@ public final class MCPServer: @unchecked Sendable {
     select_preset and set_settings (discover keys with list_settings) → slice → get_slice_report → export_gcode. \
     All lengths are millimetres. Bed coordinates: origin at the front-left corner, X right, Y back, Z up. \
     Objects can be referenced by UUID, exact name, or 1-based index. Changing objects or settings invalidates \
-    the previous slice; call slice again before exporting.
+    the previous slice; call slice again before exporting. \
+    Advanced: set_object_properties gives one object its own settings (overrides), a filament slot, or a helper \
+    role (modifier = different infill inside its volume, support_blocker, support_enforcer; add helpers with \
+    add_primitive role=…). Multi-material: set_filament_slots loads the filaments, filament slots are 1-based, \
+    and the slice report then lists per_slot usage and tool_change_count. Calibration: list_calibrations / \
+    run_calibration replace the plate with a test print (temperature, pressure advance, retraction, max flow, \
+    flow rate, first layer). save_project / open_project store and restore the whole project as a .3mf file.
     """
 }

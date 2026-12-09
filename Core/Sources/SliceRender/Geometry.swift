@@ -136,7 +136,7 @@ final class ToolpathBuffers: @unchecked Sendable {
 
     func range(for mode: ToolpathColorMode) -> ClosedRange<Float> {
         switch mode {
-        case .feature: return 0...1
+        case .feature, .filament: return 0...1
         case .speed: return speedRange
         case .layerHeight: return heightRange
         case .lineWidth: return widthRange
@@ -240,7 +240,8 @@ enum ToolpathBuilder {
                         let flow = isTravel ? 0 : m.width * m.height * m.feedrate
                         out[0] = SIMD4(p.x, p.y, p.z, isTravel ? 0 : m.width)
                         out[1] = SIMD4(e.x, e.y, e.z, isTravel ? 0 : m.height)
-                        out[2] = SIMD4(m.feedrate, flow, Float(m.fan), Float(m.feature.rawValue))
+                        out[2] = SIMD4(m.feedrate, flow, Float(m.fan),
+                                       Float(Int(m.feature.rawValue) + 32 * min(Int(m.tool), ToolpathPalette.maxTools - 1)))
                         out += 3
                         if !isTravel {
                             Acc.add(&acc.speed, m.feedrate)

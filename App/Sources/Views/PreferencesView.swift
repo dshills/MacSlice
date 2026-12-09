@@ -8,6 +8,8 @@ struct PreferencesView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
             AIPreferences()
                 .tabItem { Label("AI Integration", systemImage: "sparkles") }
+            PrinterConnectionPreferences()
+                .tabItem { Label("Printer Connection", systemImage: "network") }
         }
         .frame(width: 600)
     }

@@ -22,7 +22,12 @@ struct Frame {
     float4 gridColor;
     float4 selColor;    // rgb, outline radius in pixels
     float4 shadow;      // light dir xyz (towards light), opacity
+    float4 brush;       // paint brush centre xyz (world), radius in mm
+    float4 brushColor;  // rgb (linear), enabled
+    float4 paintColors[4]; // support enforce, support block, seam enforce, seam block (linear rgb)
+    float4 paintInfo;   // layer shown on top where both are painted (0 support, 1 seam)
     float4 featureTable[16]; // rgb (linear), visible
+    float4 toolTable[16];    // rgb (linear) per filament slot
 };
 
 struct Obj {
@@ -30,6 +35,7 @@ struct Obj {
     float4x4 normalM;
     float4 color;
     float4 flags;       // selected, out of bounds, lit, alpha
+    float4 extra;       // helper volume, brush cursor target, has paint buffer, unused
 };
 
 static inline float3 shade(float3 base, float3 N, float3 V, float3 keyDir, float3 fillDir, float specAmt) {
@@ -138,12 +144,17 @@ struct MeshOut {
     float3 world;
     float3 normal;
     float3 faceNormal;
+    float paint [[flat]];
 };
 
 vertex MeshOut mesh_vertex(MeshIn in [[stage_in]],
+                           uint vid [[vertex_id]],
                            constant Frame& F [[buffer(1)]],
-                           constant Obj& O [[buffer(2)]]) {
+                           constant Obj& O [[buffer(2)]],
+                           const device uchar* paint [[buffer(4)]]) {
     MeshOut o;
+    // one byte per triangle: support mark in bits 0-1, seam mark in bits 4-5
+    o.paint = O.extra.z > 0.5 ? float(paint[vid / 3]) : 0.0;
     float4 wp = O.model * float4(in.position, 1.0);
     o.world = wp.xyz;
     o.position = F.viewProj * wp;
@@ -163,6 +174,17 @@ fragment float4 mesh_fragment(MeshOut in [[stage_in]],
     float3 V = normalize(F.eye.xyz - in.world);
     float3 base = O.color.rgb;
 
+    if (O.extra.x > 0.5) {
+        // helper volume: translucent, two-sided, edges read stronger than faces
+        if (!front) N = -N;
+        float3 hc = shade(base, N, V, F.keyDir.xyz, F.fillDir.xyz, 0.10);
+        float fres = pow(1.0 - saturate(dot(N, V)), 2.0);
+        float a = O.flags.w * (front ? 1.0 : 0.55);
+        a = mix(a, min(1.0, a * 2.6 + 0.12), fres);
+        if (O.flags.x > 0.5) hc = hc * 1.08 + F.selColor.rgb * (0.08 + 0.30 * fres);
+        return float4(hc, a);
+    }
+
     float3 warn = float3(0.0);
     float warnAmt = 0.0;
     if (F.misc.y > 0.5 && in.world.z > 0.08) {
@@ -176,6 +198,23 @@ fragment float4 mesh_fragment(MeshOut in [[stage_in]],
         float stripes = smoothstep(0.42, 0.5, sv) - smoothstep(0.92, 1.0, sv);
         base = mix(float3(0.78, 0.05, 0.04), float3(0.95, 0.30, 0.22), stripes);
     }
+    float3 tint = float3(0.0);
+    float tintAmt = 0.0;
+    int pbits = int(in.paint + 0.5);
+    if (pbits != 0) {
+        int sup = pbits & 3;
+        int seam = (pbits >> 4) & 3;
+        bool seamFirst = F.paintInfo.x > 0.5;
+        int idx = -1;
+        if (seam != 0 && (seamFirst || sup == 0)) idx = 1 + min(seam, 2);
+        else if (sup != 0) idx = min(sup, 2) - 1;
+        if (idx >= 0) {
+            tint = F.paintColors[idx].rgb;
+            tintAmt = 1.0;
+            base = mix(base, tint, 0.90);
+            warnAmt = 0.0;
+        }
+    }
     if (!front) {
         N = -N;
         base = base * 0.35 + float3(0.05, 0.01, 0.01);
@@ -183,15 +222,33 @@ fragment float4 mesh_fragment(MeshOut in [[stage_in]],
     float3 col = shade(base, N, V, F.keyDir.xyz, F.fillDir.xyz, 0.16);
     // keep overhang warnings readable on faces that point away from the lights
     col = mix(col, max(col, warn * 0.72), warnAmt * (front ? 1.0 : 0.0));
+    // painted faces stay readable where they point away from the lights
+    col = mix(col, max(col, tint * 0.62), tintAmt * (front ? 1.0 : 0.0));
     if (O.flags.x > 0.5) {
         float fres = pow(1.0 - max(dot(N, V), 0.0), 2.5);
         col = col * 1.08 + F.selColor.rgb * (0.05 + 0.30 * fres);
+    }
+    if (O.extra.y > 0.5 && F.brushColor.a > 0.5) {
+        // brush cursor: a sphere around the hit point, drawn where it cuts the surface
+        float d = distance(in.world, F.brush.xyz);
+        float r = F.brush.w;
+        float aa = max(fwidth(d), 1e-4);
+        float inside = 1.0 - smoothstep(r - aa, r, d);
+        float ring = 1.0 - smoothstep(aa * 0.9, aa * 2.4, abs(d - r));
+        float halo = 1.0 - smoothstep(aa * 2.4, aa * 4.2, abs(d - r));
+        col = mix(col, F.brushColor.rgb, inside * 0.22);
+        col = mix(col, float3(0.02), halo * 0.55);
+        col = mix(col, mix(F.brushColor.rgb, float3(1.0), 0.72), ring);
     }
     return float4(col, 1.0);
 }
 
 fragment float4 mask_fragment(MeshOut in [[stage_in]]) {
     return float4(1.0);
+}
+
+fragment float4 helper_mask_fragment(MeshOut in [[stage_in]], constant Obj& O [[buffer(2)]]) {
+    return float4(O.color.rgb, 1.0);
 }
 
 struct ShadowOut {
@@ -262,7 +319,7 @@ struct TVert {
 struct Inst {
     float4 a;   // start xyz, width
     float4 b;   // end xyz, height
-    float4 c;   // speed, flow, fan, feature
+    float4 c;   // speed, flow, fan, feature + 32 * tool
 };
 
 struct TPOut {
@@ -291,7 +348,9 @@ vertex TPOut tp_vertex(uint vid [[vertex_id]],
                        const device Inst* insts [[buffer(3)]]) {
     Inst I = insts[iid];
     TVert v = tv[vid];
-    int feat = clamp(int(I.c.w + 0.5), 0, 15);
+    int fpack = int(I.c.w + 0.5);           // feature in bits 0-4, tool above
+    int feat = clamp(fpack & 31, 0, 15);
+    int tool = clamp(fpack >> 5, 0, 15);
     float4 entry = F.featureTable[feat];
     TPOut o;
     if (entry.a < 0.5) {
@@ -332,7 +391,9 @@ vertex TPOut tp_vertex(uint vid [[vertex_id]],
 
     float3 col = entry.rgb;
     int mode = int(F.tp.x + 0.5);
-    if (mode != 0 && !travel) {
+    if (mode == 6) {
+        if (!travel) col = F.toolTable[tool].rgb;
+    } else if (mode != 0 && !travel) {
         float sv = I.c.x;
         if (mode == 2) sv = h;
         else if (mode == 3) sv = w;
@@ -384,6 +445,32 @@ fragment float4 outline_fragment(BgOut in [[stage_in]],
     float outline = saturate(max(m, soft * 2.0)) * (1.0 - c);
     if (outline < 0.01) discard_fragment();
     return float4(F.selColor.rgb, outline);
+}
+
+// Thin outline around helper volumes, in each volume's own colour (drawn over everything so volumes
+// buried inside a model can still be found).
+fragment float4 helper_outline_fragment(BgOut in [[stage_in]],
+                                        constant Frame& F [[buffer(1)]],
+                                        texture2d<float> mask [[texture(0)]]) {
+    constexpr sampler smp(filter::linear, address::clamp_to_edge);
+    float2 uv = float2(in.uv.x, 1.0 - in.uv.y);
+    float c = mask.sample(smp, uv).a;
+    float r = max(1.0, F.selColor.w * 0.62);
+    float2 px = F.viewport.zw;
+    float m = 0.0;
+    float4 acc = float4(0.0);
+    for (int i = 0; i < 12; i++) {
+        float a = float(i) * 0.52359878;
+        float2 dir = float2(cos(a), sin(a));
+        float4 s1 = mask.sample(smp, uv + dir * px * r);
+        float4 s2 = mask.sample(smp, uv + dir * px * r * 0.5);
+        m = max(m, max(s1.a, s2.a));
+        acc += s1 + s2;
+    }
+    float outline = saturate(m) * (1.0 - c);
+    if (outline < 0.01 || acc.a < 1e-4) discard_fragment();
+    float3 col = acc.rgb / acc.a;
+    return float4(col, outline * 0.95);
 }
 """
 }

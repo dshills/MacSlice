@@ -19,6 +19,7 @@ struct MacSliceApp: App {
         .defaultSize(width: 1480, height: 920)
         .commands {
             AppCommands(state: state)
+            CalibrationCommands(state: state)
         }
 
         Window("MacSlice Help", id: "help") {
@@ -54,7 +55,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        AppState.shared.importFiles(urls)
+        // A MacSlice project replaces the plate; anything else is imported into it.
+        AppState.shared.openFiles(urls)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        AppState.shared.confirmCloseDocumentBeforeQuit() ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -122,10 +128,21 @@ struct AppCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
+            Button("New") { state.newDocument() }
+                .keyboardShortcut("n", modifiers: .command)
+            Button("Open…") { state.presentOpenPanel() }
+                .keyboardShortcut("o", modifiers: .command)
+            Menu("Open Recent") {
+                ForEach(state.document.recents, id: \.self) { url in
+                    Button(url.lastPathComponent) { state.openRecentDocument(url) }
+                }
+                if !state.document.recents.isEmpty { Divider() }
+                Button("Clear Menu") { state.clearRecentDocuments() }
+                    .disabled(state.document.recents.isEmpty)
+            }
+            Divider()
             Button("Import…") { state.presentImportPanel() }
                 .keyboardShortcut("i", modifiers: .command)
-            Button("Open…") { state.presentImportPanel() }
-                .keyboardShortcut("o", modifiers: .command)
             Menu("Add Shape") {
                 ForEach(Primitives.catalog) { info in
                     Button {
@@ -134,14 +151,27 @@ struct AppCommands: Commands {
                         Label(info.name, systemImage: info.symbol)
                     }
                 }
+                Divider()
+                HelperVolumeMenus(state: state)
             }
+        }
+
+        CommandGroup(replacing: .saveItem) {
+            Button("Save") { state.save() }
+                .keyboardShortcut("s", modifiers: .command)
+            Button("Save As…") { state.saveAs() }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
             Divider()
-            Button("Export G-code…") { state.exportGCode() }
-                .keyboardShortcut("e", modifiers: .command)
-                .disabled(!state.canExportGCode)
-            Button(state.selection.isEmpty ? "Export Plate as STL…" : "Export Selection as STL…") { state.exportSTL() }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(state.project.objects.isEmpty)
+            Menu("Export") {
+                Button("G-code…") { state.exportGCode() }
+                    .keyboardShortcut("e", modifiers: .command)
+                    .disabled(!state.canExportGCode)
+                Button(state.selection.isEmpty ? "Plate as STL…" : "Selection as STL…") { state.exportSTL() }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(state.project.objects.isEmpty)
+                Button("Plate as 3MF…") { state.export3MF() }
+                    .disabled(!state.hasPrintableObjects)
+            }
         }
 
         CommandGroup(after: .pasteboard) {
@@ -187,6 +217,14 @@ struct AppCommands: Commands {
             Toggle("Show Overhangs", isOn: $state.showOverhangs)
                 .keyboardShortcut("h", modifiers: [.command, .shift])
             Toggle("Advanced Settings", isOn: $state.showAdvancedSettings)
+            Divider()
+            Picker("Paint", selection: $state.paintTool) {
+                ForEach(PaintTool.allCases) { tool in
+                    Text(tool.menuTitle).tag(tool)
+                }
+            }
+            .pickerStyle(.inline)
+            .disabled(state.mode != .prepare || (!state.hasPaintableObjects && state.paintTool == .off))
             Divider()
         }
         SidebarCommands()

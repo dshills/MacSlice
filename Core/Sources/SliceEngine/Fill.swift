@@ -244,7 +244,7 @@ enum Fill {
         case .honeycomb:
             return clipAll(honeycomb(bounds: region.bounds, side: s * 1.54, lineWidth: Swift.min(0.5, s * 0.3)), edges)
         case .gyroid:
-            return clipAll(gyroid(bounds: region.bounds, period: s * 2.4, z: z), edges)
+            return clipAll(gyroid(bounds: region.bounds, period: s * 1.97, z: z), edges)
         }
     }
 

@@ -110,7 +110,7 @@ enum ThreeMFCodec {
 
     // MARK: - XML
 
-    private static func parseModel(_ xml: Data) -> Model {
+    static func parseModel(_ xml: Data) -> Model {
         var model = Model()
         let bytes = nulTerminatedBytes(xml)
         let n = bytes.count - 1
@@ -352,5 +352,285 @@ struct XMLScanner {
             SIMD4<Float>(v[3], v[4], v[5], 0),
             SIMD4<Float>(v[6], v[7], v[8], 0),
             SIMD4<Float>(v[9], v[10], v[11], 1)))
+    }
+}
+
+// MARK: - Writer
+
+public extension MeshIO {
+    /// A plain, standards-shaped 3MF of the plate's printed objects (visible models) for other
+    /// slicers: one mesh object per model, placed by build-item transforms, with the filament
+    /// slots as base materials. Carries no MacSlice settings — see `ProjectFile` for that.
+    static func threeMFData(for project: ProjectModel) throws -> Data {
+        let layout = ThreeMFWriter.Layout(project: project, printedOnly: true)
+        guard !layout.items.isEmpty else { throw MeshIOError.empty }
+        return try ThreeMFWriter.archive(layout, title: nil, extraParts: [])
+    }
+}
+
+/// 3MF writer (core specification): `[Content_Types].xml`, `_rels/.rels` and `3D/3dmodel.model`.
+enum ThreeMFWriter {
+    static let modelPath = "3D/3dmodel.model"
+    /// Resource id of the base-materials group; mesh objects are numbered from `firstObjectID`.
+    static let materialsID = 1
+    static let firstObjectID = 2
+
+    struct Resource {
+        let id: Int
+        let mesh: Mesh
+        let name: String
+        /// 3MF object type: "model" for printed geometry, "other" for helper volumes.
+        let type: String
+        /// Index into the base materials (the filament slot).
+        let material: Int
+    }
+
+    struct Item {
+        let resource: Int
+        let transform: simd_float4x4
+    }
+
+    /// How a scene maps onto 3MF resources and build items.
+    ///
+    /// Objects that share a `Mesh` instance (duplicates) share one resource and are placed by
+    /// several build items, which is how 3MF expresses instances. Only printed objects (visible
+    /// models) become build items; modifier, blocker and enforcer volumes and hidden models are
+    /// `type="other"` resources without a build item, so other applications do not print them.
+    /// (They must not be `type="model"`: PrusaSlicer fails to load a file with an unbuilt model.)
+    struct Layout {
+        private(set) var resources: [Resource] = []
+        private(set) var items: [Item] = []
+        private(set) var materials: [(name: String, color: String)] = []
+        /// Resource id for each scene object.
+        private(set) var resourceIDs: [UUID: Int] = [:]
+
+        private struct Key: Hashable {
+            let mesh: ObjectIdentifier
+            let type: String
+            let material: Int
+        }
+
+        init(project: ProjectModel, printedOnly: Bool) {
+            let slots = project.settings.filamentSlots
+            materials = slots.map { (name: $0.name, color: ThreeMFWriter.displayColor($0.colorHex)) }
+            var byKey: [Key: Int] = [:]
+            for object in project.objects {
+                let printed = object.role.isPrinted && object.isVisible
+                if printedOnly && !printed { continue }
+                let type = printed ? "model" : "other"
+                let material = min(max(object.extruder, 0), max(slots.count - 1, 0))
+                let key = Key(mesh: ObjectIdentifier(object.mesh), type: type, material: material)
+                let id: Int
+                if let existing = byKey[key] {
+                    id = existing
+                } else {
+                    id = ThreeMFWriter.firstObjectID + resources.count
+                    byKey[key] = id
+                    resources.append(Resource(id: id, mesh: object.mesh, name: object.name, type: type, material: material))
+                }
+                resourceIDs[object.id] = id
+                if printed { items.append(Item(resource: id, transform: object.transform)) }
+            }
+        }
+    }
+
+    static func archive(_ layout: Layout, title: String?, extraParts: [(name: String, data: Data)]) throws -> Data {
+        let model = modelXML(layout, title: title)
+        var zip = ZipWriter(capacity: model.count / 3 + 4096)
+        try zip.add(name: "[Content_Types].xml", data: Data(contentTypes(extraParts.map(\.name)).utf8))
+        try zip.add(name: "_rels/.rels", data: Data(relationships.utf8))
+        try zip.add(name: modelPath, bytes: model)
+        for part in extraParts {
+            try zip.add(name: part.name, data: part.data)
+        }
+        return zip.finish()
+    }
+
+    private static let relationships = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+         <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+        </Relationships>
+
+        """
+
+    private static func contentTypes(_ extraNames: [String]) -> String {
+        var s = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+             <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+             <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+
+            """
+        let known = ["json": "application/json", "png": "image/png", "xml": "application/xml", "txt": "text/plain"]
+        var seen = Set<String>()
+        for name in extraNames {
+            let ext = (name as NSString).pathExtension.lowercased()
+            guard !ext.isEmpty, ext != "rels", ext != "model", seen.insert(ext).inserted else { continue }
+            s += " <Default Extension=\"\(ext)\" ContentType=\"\(known[ext] ?? "application/octet-stream")\"/>\n"
+        }
+        s += "</Types>\n"
+        return s
+    }
+
+    /// `#RRGGBB` or `#RRGGBBAA` (sRGB), which is what 3MF's `displaycolor` accepts.
+    static func displayColor(_ hex: String) -> String {
+        var h = hex.trimmingCharacters(in: .whitespaces).uppercased()
+        if h.hasPrefix("#") { h.removeFirst() }
+        let valid = (h.count == 6 || h.count == 8) && h.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x46) }
+        return valid ? "#" + h : "#808080"
+    }
+
+    // MARK: Model part
+
+    static func modelXML(_ layout: Layout, title: String?) -> [UInt8] {
+        var w = XMLBytes()
+        var estimate = 2048
+        for r in layout.resources { estimate += r.mesh.vertices.count * 60 + r.mesh.indices.count * 16 }
+        w.bytes.reserveCapacity(estimate)
+
+        w.raw("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        w.raw("<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n")
+        if let title, !title.isEmpty {
+            w.raw(" <metadata name=\"Title\">")
+            w.escaped(title)
+            w.raw("</metadata>\n")
+        }
+        w.raw(" <metadata name=\"Application\">MacSlice</metadata>\n")
+        w.raw(" <resources>\n")
+        if !layout.materials.isEmpty {
+            w.raw("  <basematerials id=\"")
+            w.int(materialsID)
+            w.raw("\">\n")
+            for m in layout.materials {
+                w.raw("   <base name=\"")
+                w.escaped(m.name)
+                w.raw("\" displaycolor=\"")
+                w.escaped(m.color)
+                w.raw("\"/>\n")
+            }
+            w.raw("  </basematerials>\n")
+        }
+        for r in layout.resources {
+            w.raw("  <object id=\"")
+            w.int(r.id)
+            w.raw("\" type=\"")
+            w.escaped(r.type)
+            w.raw("\" name=\"")
+            w.escaped(r.name)
+            if !layout.materials.isEmpty {
+                w.raw("\" pid=\"")
+                w.int(materialsID)
+                w.raw("\" pindex=\"")
+                w.int(r.material)
+            }
+            w.raw("\">\n   <mesh>\n    <vertices>\n")
+            for v in r.mesh.vertices {
+                w.raw("     <vertex x=\"")
+                w.float(v.x)
+                w.raw("\" y=\"")
+                w.float(v.y)
+                w.raw("\" z=\"")
+                w.float(v.z)
+                w.raw("\"/>\n")
+            }
+            w.raw("    </vertices>\n    <triangles>\n")
+            let idx = r.mesh.indices
+            var i = 0
+            while i + 2 < idx.count {
+                w.raw("     <triangle v1=\"")
+                w.int(Int(idx[i]))
+                w.raw("\" v2=\"")
+                w.int(Int(idx[i + 1]))
+                w.raw("\" v3=\"")
+                w.int(Int(idx[i + 2]))
+                w.raw("\"/>\n")
+                i += 3
+            }
+            w.raw("    </triangles>\n   </mesh>\n  </object>\n")
+        }
+        w.raw(" </resources>\n <build>\n")
+        for item in layout.items {
+            w.raw("  <item objectid=\"")
+            w.int(item.resource)
+            w.raw("\" transform=\"")
+            let m = item.transform
+            // Row-major 4×3 for row vectors: the three basis vectors, then the translation.
+            let values: [Float] = [
+                m.columns.0.x, m.columns.0.y, m.columns.0.z,
+                m.columns.1.x, m.columns.1.y, m.columns.1.z,
+                m.columns.2.x, m.columns.2.y, m.columns.2.z,
+                m.columns.3.x, m.columns.3.y, m.columns.3.z,
+            ]
+            for (k, v) in values.enumerated() {
+                if k > 0 { w.raw(" ") }
+                w.float(v)
+            }
+            w.raw("\"/>\n")
+        }
+        w.raw(" </build>\n</model>\n")
+        return w.bytes
+    }
+}
+
+/// Append-only UTF-8 buffer for writing large XML parts quickly.
+struct XMLBytes {
+    var bytes: [UInt8] = []
+
+    @inline(__always)
+    mutating func raw(_ s: StaticString) {
+        bytes.append(contentsOf: UnsafeBufferPointer(start: s.utf8Start, count: s.utf8CodeUnitCount))
+    }
+
+    /// Text or attribute value with the five XML special characters escaped; control characters
+    /// that XML 1.0 cannot represent are dropped.
+    mutating func escaped(_ s: String) {
+        for b in s.utf8 {
+            switch b {
+            case 0x26: raw("&amp;")
+            case 0x3C: raw("&lt;")
+            case 0x3E: raw("&gt;")
+            case 0x22: raw("&quot;")
+            case 0x27: raw("&apos;")
+            case 0x09, 0x0A, 0x0D: bytes.append(0x20)
+            case 0..<0x20: break
+            default: bytes.append(b)
+            }
+        }
+    }
+
+    mutating func int(_ value: Int) {
+        if value == 0 {
+            bytes.append(0x30)
+            return
+        }
+        var v = value.magnitude
+        if value < 0 { bytes.append(0x2D) }
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 20) { tmp in
+            var n = 0
+            while v > 0 {
+                tmp[n] = 0x30 + UInt8(v % 10)
+                v /= 10
+                n += 1
+            }
+            while n > 0 {
+                n -= 1
+                bytes.append(tmp[n])
+            }
+        }
+    }
+
+    /// Shortest decimal that reads back as exactly the same `Float`.
+    mutating func float(_ v: Float) {
+        guard v.isFinite else {
+            bytes.append(0x30)
+            return
+        }
+        // Whole numbers are common (primitives, CAD exports) and much cheaper to print directly.
+        if v == v.rounded(.towardZero), abs(v) < 1e7, !(v == 0 && v.sign == .minus) {
+            int(Int(v))
+            return
+        }
+        bytes.append(contentsOf: v.description.utf8)
     }
 }

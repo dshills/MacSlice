@@ -68,7 +68,7 @@ final class ProfileLibraryTests: XCTestCase {
         let known: Set<String> = [
             "nozzle_temp", "nozzle_temp_first_layer", "bed_temp", "bed_temp_first_layer", "bed_width", "bed_depth",
             "max_z", "first_layer_height", "filament_type", "print_min_x", "print_min_y", "print_max_x",
-            "print_max_y", "layer_count", "print_time",
+            "print_max_y", "layer_count", "print_time", "nozzle_diameter", "lift_z", "park_z",
         ]
         let regex = try NSRegularExpression(pattern: "\\{([^}]*)\\}")
         for p in ProfileLibrary.printers {
@@ -85,9 +85,11 @@ final class ProfileLibraryTests: XCTestCase {
     /// Purge line and park moves must stay on the bed.
     func testStartAndEndMovesStayInsideTheBed() throws {
         let regex = try NSRegularExpression(pattern: "\\b([XY])(-?[0-9.]+)")
+        // The MK3S's Y axis travels 4 mm in front of the print area; Prusa's intro line is drawn there at Y-3.
+        let frontOverhang: [String: Double] = ["prusa-mk3s": 4]
         for p in ProfileLibrary.printers {
             let minX = p.originAtCenter ? -p.bedWidth / 2 : 0
-            let minY = p.originAtCenter ? -p.bedDepth / 2 : 0
+            let minY = (p.originAtCenter ? -p.bedDepth / 2 : 0) - (frontOverhang[p.id] ?? 0)
             for text in [p.startGCode, p.endGCode] {
                 var relative = false
                 for rawLine in text.split(separator: "\n") {
@@ -102,7 +104,7 @@ final class ProfileLibraryTests: XCTestCase {
                         if ns.substring(with: m.range(at: 1)) == "X" { x = v } else { y = v }
                     }
                     if let x { XCTAssertTrue(x >= minX && x <= minX + p.bedWidth, "\(p.id): X\(x) off the bed") }
-                    if let y { XCTAssertTrue(y >= minY && y <= minY + p.bedDepth, "\(p.id): Y\(y) off the bed") }
+                    if let y { XCTAssertTrue(y >= minY && y <= minY + p.bedDepth + (frontOverhang[p.id] ?? 0), "\(p.id): Y\(y) off the bed") }
                     if p.bedShape == .circular, let x, let y {
                         let cx = minX + p.bedWidth / 2, cy = minY + p.bedDepth / 2
                         let r = ((x - cx) * (x - cx) + (y - cy) * (y - cy)).squareRoot()
@@ -193,7 +195,7 @@ final class SettingsSchemaTests: XCTestCase {
     }
 
     func testGroupsAreOrdered() {
-        XCTAssertEqual(SettingsSchema.groups(in: .process), ["Quality", "Strength", "Speed", "Support", "Adhesion", "Travel"])
+        XCTAssertEqual(SettingsSchema.groups(in: .process), ["Quality", "Strength", "Speed", "Support", "Adhesion", "Travel", "Multi-material", "Output", "Calibration"])
         XCTAssertEqual(SettingsSchema.groups(in: .filament), ["Material", "Temperature", "Cooling", "Flow"])
         XCTAssertEqual(SettingsSchema.groups(in: .printer), ["Machine", "Limits", "Retraction", "G-code"])
         var total = 0
@@ -308,6 +310,76 @@ final class SettingsSchemaTests: XCTestCase {
         XCTAssertNoThrow(try SettingsSchema.set("process.infillPattern", to: .string("gyroid"), in: &s))
         XCTAssertEqual(s.process.infillPattern, .gyroid)
         XCTAssertNotNil(SettingsError.unknownKey("x").errorDescription)
+    }
+
+    /// The advanced-feature settings are reachable the way MCP `set_settings` and the CLI reach them.
+    func testAdvancedFeatureKeysAcceptJSON() throws {
+        var s = ProfileLibrary.defaultSettings
+        try SettingsSchema.set("process.calibration", json: "temperatureTower", in: &s)
+        XCTAssertEqual(s.process.calibration, .temperatureTower)
+        try SettingsSchema.set("process.calibration", json: "Retraction tower", in: &s)
+        XCTAssertEqual(s.process.calibration, .retractionTower)
+        XCTAssertThrowsError(try SettingsSchema.set("process.calibration", json: "bananaTower", in: &s))
+        try SettingsSchema.set("process.calibration", json: "none", in: &s)
+        XCTAssertEqual(s.process.calibration, CalibrationMode.none)
+
+        try SettingsSchema.set("process.calibrationStep", json: -5, in: &s)
+        XCTAssertEqual(s.process.calibrationStep, -5)
+        try SettingsSchema.set("process.raftLayers", json: 3, in: &s)
+        XCTAssertEqual(s.process.raftLayers, 3)
+        try SettingsSchema.set("process.arcFitting", json: true, in: &s)
+        XCTAssertTrue(s.process.arcFitting)
+        try SettingsSchema.set("process.gapFill", json: "off", in: &s)
+        XCTAssertFalse(s.process.gapFill)
+        try SettingsSchema.set("process.purgeVolume", json: "90", in: &s)
+        XCTAssertEqual(s.process.purgeVolume, 90)
+        try SettingsSchema.set("printer.toolChangeGCode", json: "M600\nG4 S1", in: &s)
+        XCTAssertEqual(s.printer.toolChangeGCode, "M600\nG4 S1")
+
+        let values = SettingsSchema.allValues(in: s)
+        XCTAssertEqual(values["process.calibration"], .string("none"))
+        XCTAssertEqual(values["printer.toolChangeGCode"], .string("M600\nG4 S1"))
+        for d in SettingsSchema.all where d.group == "Multi-material" || d.group == "Output" || d.group == "Calibration" {
+            XCTAssertTrue(d.isAdvanced, "\(d.key) should be advanced")
+        }
+    }
+
+    /// Extra filament slots are a list on `PrintSettings`, not a schema setting; `filament.*` keys reach them by slot.
+    func testFilamentSlotAccess() throws {
+        var s = ProfileLibrary.defaultSettings
+        let petg = try XCTUnwrap(ProfileLibrary.filaments.first { $0.type == "PETG" })
+        s.extraFilaments = [petg]
+        let main = s.filament
+
+        XCTAssertNil(SettingsSchema.descriptor(for: "filament.extraFilaments"))
+        XCTAssertEqual(SettingsSchema.value(for: "filament.nozzleTemp", in: s, filamentSlot: 0), .number(main.nozzleTemp))
+        XCTAssertEqual(SettingsSchema.value(for: "filament.nozzleTemp", in: s, filamentSlot: 1), .number(petg.nozzleTemp))
+        XCTAssertNil(SettingsSchema.value(for: "filament.nozzleTemp", in: s, filamentSlot: 2))
+        // Non-filament keys ignore the slot.
+        XCTAssertEqual(SettingsSchema.value(for: "process.layerHeight", in: s, filamentSlot: 1),
+                       .number(s.process.layerHeight))
+
+        try SettingsSchema.set("filament.nozzleTemp", to: .number(245), in: &s, filamentSlot: 1)
+        XCTAssertEqual(s.extraFilaments[0].nozzleTemp, 245)
+        XCTAssertEqual(s.filament, main, "slot 0 must be untouched")
+        try SettingsSchema.set("filament.colorHex", to: .string("#112233"), in: &s, filamentSlot: 1)
+        XCTAssertEqual(s.filament(slot: 1).colorHex, "#112233")
+
+        let before = s
+        XCTAssertThrowsError(try SettingsSchema.set("filament.nozzleTemp", to: .number(9999), in: &s, filamentSlot: 1))
+        XCTAssertThrowsError(try SettingsSchema.set("filament.nozzleTemp", to: .number(230), in: &s, filamentSlot: 2))
+        XCTAssertEqual(s, before)
+
+        // Writing through the plain API leaves the extra slots alone.
+        try SettingsSchema.set("filament.nozzleTemp", to: .number(200), in: &s)
+        XCTAssertEqual(s.extraFilaments, before.extraFilaments)
+        try SettingsSchema.set("process.wallCount", to: .integer(5), in: &s, filamentSlot: 1)
+        XCTAssertEqual(s.process.wallCount, 5)
+
+        // Slots survive a save / load round trip.
+        let data = try JSONEncoder().encode(s)
+        let loaded = try XCTUnwrap(PrintSettings.decodeLenient(data, defaults: ProfileLibrary.defaultSettings))
+        XCTAssertEqual(loaded.extraFilaments, s.extraFilaments)
     }
 
     func testRetractOverrideMapsZeroToNil() throws {

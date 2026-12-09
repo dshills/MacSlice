@@ -21,7 +21,7 @@ struct ContentView: View {
                         .inspectorColumnWidth(min: 300, ideal: 336, max: 460)
                 }
         }
-        .navigationTitle("MacSlice")
+        .documentWindowChrome()
         .navigationSubtitle(state.windowSubtitle)
         .toolbar {
             MainToolbar(state: state, mcp: mcp, showInspector: $showInspector)
@@ -30,6 +30,7 @@ struct ContentView: View {
             if state.mainWindow !== window { state.mainWindow = window }
         })
         .onAppear { state.undoManager = undoManager }
+        .calibrationSheet()
         .onChange(of: undoManager) { _, newValue in state.undoManager = newValue }
         .alert(state.alert?.title ?? "", isPresented: alertBinding, presenting: state.alert) { _ in
             Button("OK", role: .cancel) {}
@@ -67,6 +68,8 @@ struct MainToolbar: ToolbarContent {
                         Label(info.name, systemImage: info.symbol)
                     }
                 }
+                Divider()
+                HelperVolumeMenus(state: state)
             } label: {
                 Label("Add Shape", systemImage: "cube")
             }
@@ -105,6 +108,8 @@ struct MainToolbar: ToolbarContent {
             }
             .help("Delete the selection (⌫)")
             .disabled(state.selection.isEmpty)
+
+            PaintToolbarMenu(state: state)
         }
 
         ToolbarItem(placement: .principal) {
@@ -130,6 +135,8 @@ struct MainToolbar: ToolbarContent {
             }
             .help(state.canExportGCode ? "Export G-code (⌘E)" : "Slice first to export G-code")
             .disabled(!state.canExportGCode)
+
+            SendToPrinterButton(state: state)
 
             Button {
                 showInspector.toggle()

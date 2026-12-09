@@ -11,8 +11,25 @@ struct ToolPlanner {
     private var z = 2.0
     private var hasExtruded = false
     private var seamHints: [Vec2] = []
+    /// Painted seam points on the current layer (see `LayerPlan.seamEnforce` / `seamBlock`).
+    private var seamEnforce: [Vec2] = []
+    private var seamBlock: [Vec2] = []
     private var rng = SplitMix(seed: 0xC0FFEE)
     private let zSpeed = 10.0
+    /// Filament slot currently loaded.
+    private var tool: UInt8 = 0
+    private var toolChosen = false
+    /// Purge tower, when the print changes filament and the profile asks for one (set by `prepare`).
+    private var tower: WipeTower?
+    /// Retraction each parked slot was left with (mm), indexed by slot.
+    private var parked: [Double] = []
+    // Per-layer tower bookkeeping.
+    private var layerHeight = 0.2
+    private var layerChanges = 0
+    private var changesDone = 0
+    private var towerShellDone = false
+    /// Seconds allowed for one filament change in the time estimate.
+    static let toolChangeSeconds = 15.0
 
     init(cfg: Cfg) {
         self.cfg = cfg
@@ -24,55 +41,67 @@ struct ToolPlanner {
         let hasPaths = !lp.prelude.isEmpty || !lp.support.isEmpty
             || lp.islands.contains { !$0.outerWalls.isEmpty || !$0.innerWalls.isEmpty || !$0.groups.isEmpty }
         guard hasPaths else { return nil }
+        seamEnforce = lp.seamEnforce
+        seamBlock = lp.seamBlock
 
         let start = Vec3(Float(pos.x), Float(pos.y), Float(z))
         var moves: [ToolMove] = []
         let edges = EdgeSet(polygons: lp.outlinePolys)
-        let fil = cfg.s.filament
-        let fanOn = lp.index >= fil.disableFanFirstLayers
-        let fan = UInt8(Swift.max(0, Swift.min(100, fanOn ? fil.fanSpeed : 0)))
-        let bridgeFan = UInt8(Swift.max(0, Swift.min(100, fanOn ? Swift.max(fil.fanSpeed, fil.bridgeFanSpeed) : 0)))
-        var ctx = LayerCtx(z: lp.z, index: lp.index, fan: fan, bridgeFan: bridgeFan)
-
+        // The first layer starts with whichever slot it needs first, so no change is wasted.
+        if !toolChosen, let firstTool = toolOrder(lp).first {
+            tool = UInt8(firstTool)
+            toolChosen = true
+        }
+        // Fan, cooling and retraction follow the filament of the slot that is printing.
+        var ctx = LayerCtx(z: lp.z, index: lp.index, fan: 0, bridgeFan: 0)
+        applyFilament(to: &ctx)
+        beginLayerTools(lp)
         if lp.spiral {
             planSpiral(lp, &moves, &ctx, edges)
         } else {
             var newHints: [Vec2] = []
             // Skirt / brim keep their generated order.
+            // Skirt, brim, raft and supports print with whichever slot is loaded: no change just for them.
             for path in lp.prelude {
-                printLoopOrLine(path, seam: .nearest, &moves, ctx, edges, sameIsland: false, hints: nil)
+                printLoopOrLine(loadedSlot(path), seam: .nearest, &moves, ctx, edges, sameIsland: false, hints: nil)
             }
             for group in lp.support {
-                printGroup(group, &moves, ctx, edges, sameIsland: false)
+                printGroup(loadedSlot(group), &moves, ctx, edges, sameIsland: false)
             }
-            // Islands, nearest first.
-            var remaining = Array(lp.islands.indices)
-            while !remaining.isEmpty {
-                var bestK = 0
-                var bestD = Double.infinity
-                for (k, idx) in remaining.enumerated() {
-                    let d = dist2(pos, lp.islands[idx].anchor)
-                    if d < bestD {
-                        bestD = d
-                        bestK = k
+            // A layer without a filament change still gets its tower layer, printed by the loaded slot.
+            if layerChanges == 0 { printTowerShell(&moves, ctx, edges) }
+            // Islands, one filament slot at a time (the loaded one first), nearest first within a slot.
+            for t in toolOrder(lp) {
+                var remaining = lp.islands.indices.filter { lp.islands[$0].tool == t }
+                if remaining.isEmpty { continue }
+                switchTool(to: t, &moves, &ctx, edges)
+                while !remaining.isEmpty {
+                    var bestK = 0
+                    var bestD = Double.infinity
+                    for (k, idx) in remaining.enumerated() {
+                        let d = dist2(pos, lp.islands[idx].anchor)
+                        if d < bestD {
+                            bestD = d
+                            bestK = k
+                        }
                     }
-                }
-                let island = lp.islands[remaining.remove(at: bestK)]
-                var first = true
-                let wallSets: [[ExtPath]] = cfg.p.wallOrder == .innerOuter
-                    ? [island.innerWalls, island.outerWalls] : [island.outerWalls, island.innerWalls]
-                for set in wallSets where !set.isEmpty {
-                    var index = NearestIndex(points: Self.indexPoints(set), pathCount: set.count)
-                    while let (k, _) = index.popNearest(to: pos) {
-                        let w = set[k]
-                        let seam = printLoopOrLine(w, seam: cfg.p.seamPosition, &moves, ctx, edges, sameIsland: !first, hints: seamHints)
-                        if w.feature == .outerWall, let seam { newHints.append(seam) }
+                    let island = lp.islands[remaining.remove(at: bestK)]
+                    var first = true
+                    let wallSets: [[ExtPath]] = cfg.p.wallOrder == .innerOuter
+                        ? [island.innerWalls, island.outerWalls] : [island.outerWalls, island.innerWalls]
+                    for set in wallSets where !set.isEmpty {
+                        var index = NearestIndex(points: Self.indexPoints(set), pathCount: set.count)
+                        while let (k, _) = index.popNearest(to: pos) {
+                            let w = set[k]
+                            let seam = printLoopOrLine(w, seam: island.seam, &moves, ctx, edges, sameIsland: !first, hints: seamHints)
+                            if w.feature == .outerWall, let seam { newHints.append(seam) }
+                            first = false
+                        }
+                    }
+                    for group in island.groups {
+                        printGroup(group, &moves, ctx, edges, sameIsland: !first)
                         first = false
                     }
-                }
-                for group in island.groups {
-                    printGroup(group, &moves, ctx, edges, sameIsland: !first)
-                    first = false
                 }
             }
             if !newHints.isEmpty { seamHints = newHints }
@@ -81,22 +110,241 @@ struct ToolPlanner {
 
         // Timing and cooling.
         var t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index)
-        if lp.index >= 1, fil.minLayerTime > 0, t < fil.minLayerTime {
+        // Each slot's filament has its own cooling needs: the layer honours the longest minimum time
+        // of the filaments on it, and every move its own filament's speed floor. Filament changes
+        // take time too, during which the part cools.
+        let cooling = slotCooling(moves)
+        let changeTime = Double(cooling.changes) * Self.toolChangeSeconds
+        if lp.index >= 1, cooling.minLayerTime > 0, t + changeTime < cooling.minLayerTime, cfg.p.calibration != .flowTower {
             var extrusionTime = 0.0
             for m in moves where m.feature.isExtrusion { extrusionTime += Double(m.duration) }
-            let other = t - extrusionTime
-            let target = fil.minLayerTime - other
+            let other = t - extrusionTime + changeTime
+            let target = cooling.minLayerTime - other
             if extrusionTime > 0, target > extrusionTime {
                 let factor = extrusionTime / target
-                let floorV = Float(Swift.max(1, fil.minPrintSpeed))
                 for k in 0..<moves.count where moves[k].feature.isExtrusion {
+                    let floorV = cooling.speedFloor[Swift.min(Int(moves[k].tool), cooling.speedFloor.count - 1)]
                     let slowed = Swift.max(floorV, moves[k].feedrate * Float(factor))
                     moves[k].feedrate = Swift.min(moves[k].feedrate, slowed)
                 }
                 t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index)
             }
         }
+        if cooling.changes > 0 {
+            // The allowance for a filament change sits on the first move the new slot makes.
+            // (the purge on the wipe tower when there is one, so the time shows up under that feature).
+            for k in 1..<moves.count where moves[k].tool != moves[k - 1].tool {
+                var j = k
+                let limit = Swift.min(moves.count, k + 8)
+                while j < limit, moves[j].tool == moves[k].tool, moves[j].feature != .wipeTower { j += 1 }
+                let at = j < limit && moves[j].tool == moves[k].tool ? j : k
+                moves[at].duration += Float(Self.toolChangeSeconds)
+            }
+            t += changeTime
+        }
         return SlicedLayer(index: lp.index, z: Float(lp.z), height: Float(lp.height), start: start, moves: moves, duration: Float(t))
+    }
+
+    /// Slots used on this layer: the loaded one first (no change needed), then ascending.
+    private func toolOrder(_ lp: LayerPlan) -> [Int] {
+        Self.toolOrder(lp, loaded: toolChosen ? Int(tool) : nil)
+    }
+
+    private static func toolOrder(_ lp: LayerPlan, loaded: Int?) -> [Int] {
+        var used = Set<Int>()
+        for isl in lp.islands where !isl.outerWalls.isEmpty || !isl.innerWalls.isEmpty || !isl.groups.isEmpty {
+            used.insert(Swift.max(0, Swift.min(255, isl.tool)))
+        }
+        var order = used.sorted()
+        if let loaded, let k = order.firstIndex(of: loaded) {
+            order.remove(at: k)
+            order.insert(loaded, at: 0)
+        }
+        return order
+    }
+
+    // MARK: Filament slots
+
+    /// Works out, before any layer is planned, which slot the print starts with and whether it needs a
+    /// purge tower. Call once with all layers, after the raft is in place. Returns warnings for the
+    /// user (tower off the bed or on top of the models).
+    mutating func prepare(_ plans: [LayerPlan]) -> [String] {
+        var uses: [WipeTower.LayerUse] = []
+        var loaded: Int? = toolChosen ? Int(tool) : nil
+        var first: Int? = nil
+        var usedSlots = Set<Int>()
+        for lp in plans {
+            let order = lp.spiral ? [] : Self.toolOrder(lp, loaded: loaded)
+            guard let lead = order.first else {
+                uses.append(WipeTower.LayerUse(index: lp.index, height: lp.height, changes: 0))
+                continue
+            }
+            if first == nil { first = lead }
+            usedSlots.formUnion(order)
+            let changes = loaded == nil || lead == loaded ? order.count - 1 : order.count
+            uses.append(WipeTower.LayerUse(index: lp.index, height: lp.height, changes: changes))
+            loaded = order.last
+        }
+        if !toolChosen, let first {
+            tool = UInt8(first)
+            toolChosen = true
+        }
+        parked = [Double](repeating: 0, count: Swift.max(1, cfg.s.filamentSlots.count))
+        guard cfg.p.wipeTower, usedSlots.count > 1, let t = WipeTower.make(layers: uses, cfg: cfg) else { return [] }
+        tower = t
+        return t.warnings(plans: plans, cfg: cfg)
+    }
+
+    private func filament(_ slot: UInt8) -> FilamentProfile { cfg.s.filament(slot: Int(slot)) }
+
+    /// Retraction length for a slot: its filament's override, else the printer's.
+    private func retractLength(_ slot: UInt8) -> Double {
+        filament(slot).retractLengthOverride ?? cfg.s.printer.retractLength
+    }
+
+    /// Fan speeds for the slot that is printing.
+    private func applyFilament(to ctx: inout LayerCtx) {
+        let fil = filament(tool)
+        let fanOn = ctx.index >= fil.disableFanFirstLayers
+        ctx.fan = UInt8(Swift.max(0, Swift.min(100, fanOn ? fil.fanSpeed : 0)))
+        ctx.bridgeFan = UInt8(Swift.max(0, Swift.min(100, fanOn ? Swift.max(fil.fanSpeed, fil.bridgeFanSpeed) : 0)))
+    }
+
+    private mutating func beginLayerTools(_ lp: LayerPlan) {
+        layerHeight = lp.height
+        changesDone = 0
+        towerShellDone = false
+        let order = lp.spiral ? [] : toolOrder(lp)
+        layerChanges = order.isEmpty ? 0 : order.count - (order[0] == Int(tool) ? 1 : 0)
+    }
+
+    private func towerActive(_ layer: Int) -> Bool {
+        guard let tower else { return false }
+        return layer <= tower.lastLayer
+    }
+
+    /// Paths planned for slot 1 (skirt, brim, raft, supports) carry its filament-per-mm; when another
+    /// slot prints them the amount follows that slot's filament diameter and flow ratio.
+    private func loadedSlot(_ path: ExtPath) -> ExtPath {
+        guard tool != 0 else { return path }
+        var out = path
+        out.ePerMM *= slotFlowScale
+        return out
+    }
+
+    private func loadedSlot(_ group: PathGroup) -> PathGroup {
+        guard tool != 0 else { return group }
+        let k = slotFlowScale
+        var out = group
+        for i in out.paths.indices { out.paths[i].ePerMM *= k }
+        return out
+    }
+
+    private var slotFlowScale: Double {
+        let a = cfg.s.filament, b = filament(tool)
+        guard a.diameter > 0, b.diameter > 0, a.flowRatio > 0 else { return 1 }
+        return (b.flowRatio / (b.diameter * b.diameter)) / (a.flowRatio / (a.diameter * a.diameter))
+    }
+
+    private struct SlotCooling {
+        var minLayerTime: Double
+        var speedFloor: [Float]
+        var changes: Int
+    }
+
+    private func slotCooling(_ moves: [ToolMove]) -> SlotCooling {
+        let slots = cfg.s.filamentSlots
+        var out = SlotCooling(minLayerTime: 0, speedFloor: slots.map { Float(Swift.max(1, $0.minPrintSpeed)) }, changes: 0)
+        var seen: UInt8? = nil
+        for m in moves where m.tool != seen {
+            if seen != nil { out.changes += 1 }
+            seen = m.tool
+            out.minLayerTime = Swift.max(out.minLayerTime, slots[Swift.min(Int(m.tool), slots.count - 1)].minLayerTime)
+        }
+        return out
+    }
+
+    /// Changes filament slot. The old filament is parked retracted; with a purge tower the nozzle goes
+    /// there first, so the change and its ooze happen over the tower, and the new filament purges
+    /// before it touches the part. The G-code writer emits the printer's change sequence where the
+    /// slot number changes, which is the new slot's first move.
+    private mutating func switchTool(to t: Int, _ moves: inout [ToolMove], _ ctx: inout LayerCtx, _ edges: EdgeSet) {
+        let next = UInt8(Swift.max(0, Swift.min(255, t)))
+        guard next != tool else { return }
+        let pr = cfg.s.printer
+        if parked.isEmpty { parked = [Double](repeating: 0, count: Swift.max(1, cfg.s.filamentSlots.count)) }
+        let oldSlot = Swift.min(Int(tool), parked.count - 1), newSlot = Swift.min(Int(next), parked.count - 1)
+        if hasExtruded {
+            let len = Swift.max(0.5, retractLength(tool))
+            moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: Float(-len),
+                                  feedrate: Float(Swift.max(1, pr.retractSpeed)), width: 0, height: 0, feature: .retract, fan: ctx.fan, tool: tool))
+            parked[oldSlot] = len
+        }
+        let purging = towerActive(ctx.index)
+        if purging, let tower {
+            moveParked(to: tower.entry(band: changesDone, layer: ctx.index, height: layerHeight, cfg: cfg), &moves, ctx)
+        }
+        tool = next
+        applyFilament(to: &ctx)
+        // A slot that was parked retracted earlier recovers here; one used for the first time has
+        // nothing to recover.
+        let dv = pr.deretractSpeed > 0 ? pr.deretractSpeed : pr.retractSpeed
+        if parked[newSlot] > 0 {
+            moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: Float(parked[newSlot]),
+                                  feedrate: Float(Swift.max(1, dv)), width: 0, height: 0, feature: .unretract, fan: ctx.fan, tool: tool))
+            parked[newSlot] = 0
+        }
+        if purging, let tower {
+            let fil = filament(tool)
+            let r = fil.diameter / 2
+            for var path in tower.purge(band: changesDone, layer: ctx.index, height: layerHeight, cfg: cfg, filamentArea: .pi * r * r) {
+                // Purging is solid extrusion: keep it within what the new filament can melt.
+                let area = path.ePerMM * .pi * r * r
+                if fil.maxVolumetricSpeed > 0, area > 1e-9 { path.speed = Swift.min(path.speed, fil.maxVolumetricSpeed / area) }
+                printOpen(path.pts, path, &moves, ctx, edges, sameIsland: true)
+            }
+            changesDone += 1
+            // The rest of the tower layer rides on the first change, with the freshly loaded filament.
+            printTowerShell(&moves, ctx, edges)
+        }
+    }
+
+    /// Travel with the filament already retracted: hop, move, come back down. No retraction of its own.
+    private mutating func moveParked(to target: Vec2, _ moves: inout [ToolMove], _ ctx: LayerCtx) {
+        let pr = cfg.s.printer
+        let travelV = Float(cfg.speed(.travel, layer: ctx.index, width: 0, height: 0))
+        let travelZ = Swift.max(z, ctx.z) + Swift.max(0, pr.zHop)
+        if abs(travelZ - z) > 1e-6 {
+            z = travelZ
+            moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: 0, feedrate: Float(zSpeed),
+                                  width: 0, height: 0, feature: .travel, fan: ctx.fan, tool: tool))
+        }
+        if dist(pos, target) >= 0.02 {
+            pos = target
+            moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: 0, feedrate: travelV,
+                                  width: 0, height: 0, feature: .travel, fan: ctx.fan, tool: tool))
+        }
+        if abs(z - ctx.z) > 1e-6 {
+            z = ctx.z
+            moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: 0, feedrate: Float(zSpeed),
+                                  width: 0, height: 0, feature: .travel, fan: ctx.fan, tool: tool))
+        }
+    }
+
+    /// Perimeter and sparse bands of this layer's tower, once per layer, with the loaded slot.
+    private mutating func printTowerShell(_ moves: inout [ToolMove], _ ctx: LayerCtx, _ edges: EdgeSet) {
+        guard !towerShellDone, towerActive(ctx.index), let tower else { return }
+        towerShellDone = true
+        let fil = filament(tool)
+        let r = fil.diameter / 2
+        let area = Double.pi * r * r
+        let c = cfg
+        let paths = tower.shell(firstSparseBand: layerChanges, layer: ctx.index, height: layerHeight, cfg: cfg) { w, h in
+            c.crossSection(w, h) / area * fil.flowRatio
+        }
+        for path in paths {
+            printLoopOrLine(path, seam: .nearest, &moves, ctx, edges, sameIsland: false, hints: nil)
+        }
     }
 
     private struct LayerCtx {
@@ -159,14 +407,22 @@ struct ToolPlanner {
             printOpen(path.pts, path, &moves, ctx, edges, sameIsland: sameIsland)
             return nil
         }
-        let k = seamIndex(path.pts, policy: seam, hints: hints, layer: ctx.index)
+        // Painted seams apply to outer walls: paint wins over the policy, blocked spots are avoided.
+        var loop = path.pts
+        let k: Int
+        if path.feature == .outerWall, let painted = paintedSeam(&loop, hints: hints) {
+            k = painted
+        } else {
+            let chosen = seamIndex(loop, policy: seam, hints: hints, layer: ctx.index)
+            k = path.feature == .outerWall ? avoidingBlockedSeam(loop, chosen: chosen, policy: seam) : chosen
+        }
         var pts: [Vec2] = []
-        pts.reserveCapacity(path.pts.count + 1)
-        pts.append(contentsOf: path.pts[k...])
-        pts.append(contentsOf: path.pts[..<k])
-        pts.append(path.pts[k])
+        pts.reserveCapacity(loop.count + 1)
+        pts.append(contentsOf: loop[k...])
+        pts.append(contentsOf: loop[..<k])
+        pts.append(loop[k])
         printOpen(pts, path, &moves, ctx, edges, sameIsland: sameIsland)
-        return path.pts[k]
+        return loop[k]
     }
 
     private mutating func printOpen(_ pts: [Vec2], _ path: ExtPath, _ moves: inout [ToolMove], _ ctx: LayerCtx,
@@ -175,7 +431,8 @@ struct ToolPlanner {
         travel(to: pts[0], &moves, ctx, edges, sameIsland: sameIsland)
         let fan = path.feature == .bridge ? ctx.bridgeFan : ctx.fan
         let zf = Float(ctx.z)
-        let w = Float(path.width), h = Float(path.height), v = Float(path.speed)
+        let w = Float(path.width), h = Float(path.height)
+        let v = Float(Calibration.speed(path, cfg: cfg, z: ctx.z, layer: ctx.index))
         var prev = pts[0]
         for i in 1..<pts.count {
             let q = pts[i]
@@ -183,7 +440,7 @@ struct ToolPlanner {
             if len < 0.004 && i < pts.count - 1 { continue }
             if len < 1e-4 { continue }
             moves.append(ToolMove(x: Float(q.x), y: Float(q.y), z: zf, e: Float(len * path.ePerMM), feedrate: v,
-                                  width: w, height: h, feature: path.feature, fan: fan))
+                                  width: w, height: h, feature: path.feature, fan: fan, tool: tool))
             prev = q
         }
         pos = prev
@@ -197,7 +454,8 @@ struct ToolPlanner {
         let zChange = abs(z - ctx.z) > 1e-6
         if d < 0.02 && !zChange { return }
         let pr = cfg.s.printer
-        let retractLen = cfg.s.resolvedRetractLength
+        // The loaded slot's filament decides the retraction (a retraction tower overrides it).
+        let retractLen = cfg.p.calibration == .retractionTower ? Calibration.retractLength(cfg, z: ctx.z) : retractLength(tool)
         var retract = hasExtruded && retractLen > 0 && d >= pr.minTravelForRetraction
         if retract && cfg.p.retractOnlyWhenCrossingWalls && sameIsland && !zChange {
             if !edges.segmentCrosses(pos, target) { retract = false }
@@ -205,29 +463,29 @@ struct ToolPlanner {
         let travelV = Float(cfg.speed(.travel, layer: ctx.index, width: 0, height: 0))
         if retract {
             moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: Float(-retractLen),
-                                  feedrate: Float(Swift.max(1, pr.retractSpeed)), width: 0, height: 0, feature: .retract, fan: ctx.fan))
+                                  feedrate: Float(Swift.max(1, pr.retractSpeed)), width: 0, height: 0, feature: .retract, fan: ctx.fan, tool: tool))
         }
         let hop = retract ? Swift.max(0, pr.zHop) : 0
         let travelZ = Swift.max(z, ctx.z) + hop
         if abs(travelZ - z) > 1e-6 {
             z = travelZ
             moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: 0, feedrate: Float(zSpeed),
-                                  width: 0, height: 0, feature: .travel, fan: ctx.fan))
+                                  width: 0, height: 0, feature: .travel, fan: ctx.fan, tool: tool))
         }
         if d >= 0.02 {
             pos = target
             moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: 0, feedrate: travelV,
-                                  width: 0, height: 0, feature: .travel, fan: ctx.fan))
+                                  width: 0, height: 0, feature: .travel, fan: ctx.fan, tool: tool))
         }
         if abs(z - ctx.z) > 1e-6 {
             z = ctx.z
             moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: 0, feedrate: Float(zSpeed),
-                                  width: 0, height: 0, feature: .travel, fan: ctx.fan))
+                                  width: 0, height: 0, feature: .travel, fan: ctx.fan, tool: tool))
         }
         if retract {
             let dv = pr.deretractSpeed > 0 ? pr.deretractSpeed : pr.retractSpeed
             moves.append(ToolMove(x: Float(pos.x), y: Float(pos.y), z: Float(z), e: Float(retractLen),
-                                  feedrate: Float(Swift.max(1, dv)), width: 0, height: 0, feature: .unretract, fan: ctx.fan))
+                                  feedrate: Float(Swift.max(1, dv)), width: 0, height: 0, feature: .unretract, fan: ctx.fan, tool: tool))
         }
     }
 
@@ -261,7 +519,7 @@ struct ToolPlanner {
                 // Tiny hop between consecutive loops is extruded to keep the wall continuous.
                 moves.append(ToolMove(x: Float(pts[0].x), y: Float(pts[0].y), z: Float(z),
                                       e: Float(dist(pos, pts[0]) * wall.ePerMM), feedrate: Float(wall.speed),
-                                      width: Float(wall.width), height: Float(wall.height), feature: .outerWall, fan: ctx.fan))
+                                      width: Float(wall.width), height: Float(wall.height), feature: .outerWall, fan: ctx.fan, tool: tool))
                 pos = pts[0]
             }
         }
@@ -275,7 +533,7 @@ struct ToolPlanner {
             let zz = lp.zBottom + (lp.z - lp.zBottom) * Swift.min(1, run / bestLen)
             moves.append(ToolMove(x: Float(q.x), y: Float(q.y), z: Float(zz), e: Float(len * wall.ePerMM),
                                   feedrate: Float(wall.speed), width: Float(wall.width), height: Float(wall.height),
-                                  feature: .outerWall, fan: ctx.fan))
+                                  feature: .outerWall, fan: ctx.fan, tool: tool))
             prev = q
         }
         pos = prev
@@ -307,13 +565,15 @@ struct ToolPlanner {
     }
 
     /// Index of the sharpest corner (concave corners preferred), or nil for smooth outlines.
-    private func sharpestCorner(_ pts: [Vec2]) -> Int? {
+    /// With `allowed`, only vertices flagged true are candidates.
+    private func sharpestCorner(_ pts: [Vec2], allowed: [Bool]? = nil) -> Int? {
         let n = pts.count
         guard n >= 3 else { return nil }
         let orient = signedArea(pts) >= 0 ? 1.0 : -1.0
         var best: Int?
         var bestScore = 0.45
         for i in 0..<n {
+            if let allowed, !allowed[i] { continue }
             let a = pts[(i + n - 1) % n], b = pts[i], c = pts[(i + 1) % n]
             let u = b - a, v = c - b
             let lu = (u.x * u.x + u.y * u.y).squareRoot(), lv = (v.x * v.x + v.y * v.y).squareRoot()
@@ -357,6 +617,127 @@ struct ToolPlanner {
         }
     }
 
+    // MARK: Painted seams
+
+    /// Paint further than this from a loop does not belong to it (mm). Seam points lie on the model
+    /// surface, so about half a line width outside the outer wall's centre line.
+    private static let seamPaintReach = 1.5
+    /// Seams keep at least this far from "block" paint when the loop offers an alternative (mm).
+    private static let seamBlockReach = 2.0
+
+    /// Painted points inside the loop's bounding box grown by `reach`, thinned so the search stays cheap
+    /// on very long loops.
+    private func paintNear(_ points: [Vec2], loop: [Vec2], reach: Double) -> [Vec2] {
+        guard !points.isEmpty, loop.count >= 3 else { return [] }
+        let b = polygonBounds(loop)
+        let lo = b.min - Vec2(reach, reach), hi = b.max + Vec2(reach, reach)
+        var out: [Vec2] = []
+        for p in points where p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y { out.append(p) }
+        let budget = 2_000_000 / Swift.max(1, loop.count)
+        if out.count > budget, budget > 0 {
+            let step = (out.count + budget - 1) / budget
+            out = stride(from: 0, to: out.count, by: step).map { out[$0] }
+        }
+        return out
+    }
+
+    /// If "enforce" seam paint touches this loop, returns the index of the vertex to start at, inserting
+    /// one where the paint falls in the middle of an edge. Returns nil when no paint is near.
+    private func paintedSeam(_ loop: inout [Vec2], hints: [Vec2]?) -> Int? {
+        let paint = paintNear(seamEnforce, loop: loop, reach: Self.seamPaintReach)
+        guard !paint.isEmpty else { return nil }
+        // Closest point on the loop for every painted point within reach.
+        struct Hit {
+            var point: Vec2
+            var segment: Int
+        }
+        let n = loop.count
+        let reach2 = Self.seamPaintReach * Self.seamPaintReach
+        var hits: [Hit] = []
+        for e in paint {
+            var best = Hit(point: loop[0], segment: 0)
+            var bestD = Double.infinity
+            for i in 0..<n {
+                let a = loop[i], b = loop[(i + 1) % n]
+                let ab = b - a
+                let len2 = dot2(ab, ab)
+                let t = len2 > 1e-18 ? Swift.max(0, Swift.min(1, dot2(e - a, ab) / len2)) : 0
+                let q = a + ab * t
+                let d = dist2(e, q)
+                if d < bestD {
+                    bestD = d
+                    best = Hit(point: q, segment: i)
+                }
+            }
+            if bestD <= reach2 { hits.append(best) }
+        }
+        guard !hits.isEmpty else { return nil }
+
+        // Stay on the previous layer's seam while it is still on the paint; otherwise take the middle
+        // of the painted stretch so the seam does not hug one edge of the brush stroke.
+        var pick = -1
+        if let hints, !hints.isEmpty {
+            var bestD = 1.0
+            for (k, h) in hits.enumerated() {
+                for hint in hints {
+                    let d = dist2(h.point, hint)
+                    if d < bestD {
+                        bestD = d
+                        pick = k
+                    }
+                }
+            }
+        }
+        if pick < 0 {
+            var c = Vec2(0, 0)
+            for h in hits { c += h.point }
+            c = c / Double(hits.count)
+            var bestD = Double.infinity
+            for (k, h) in hits.enumerated() {
+                let d = dist2(h.point, c)
+                if d < bestD {
+                    bestD = d
+                    pick = k
+                }
+            }
+        }
+        let hit = hits[pick]
+        let i0 = hit.segment, i1 = (hit.segment + 1) % n
+        if dist(loop[i0], hit.point) <= 0.2 { return i0 }
+        if dist(loop[i1], hit.point) <= 0.2 { return i1 }
+        loop.insert(hit.point, at: i0 + 1)
+        return i0 + 1
+    }
+
+    /// Moves the seam off "block" paint: to the sharpest unblocked corner for the corner-seeking policies,
+    /// otherwise to the unblocked vertex closest to the original choice. Keeps `chosen` when the whole
+    /// loop is blocked.
+    private func avoidingBlockedSeam(_ loop: [Vec2], chosen: Int, policy: SeamPosition) -> Int {
+        let paint = paintNear(seamBlock, loop: loop, reach: Self.seamBlockReach)
+        guard !paint.isEmpty else { return chosen }
+        let reach2 = Self.seamBlockReach * Self.seamBlockReach
+        func blocked(_ v: Vec2) -> Bool {
+            for p in paint where dist2(p, v) <= reach2 { return true }
+            return false
+        }
+        guard blocked(loop[chosen]) else { return chosen }
+        let allowed = loop.map { !blocked($0) }
+        guard allowed.contains(true) else { return chosen }
+        if policy == .aligned || policy == .sharpestCorner, let corner = sharpestCorner(loop, allowed: allowed) {
+            return corner
+        }
+        var best = chosen
+        var bestD = Double.infinity
+        for i in 0..<loop.count where allowed[i] {
+            let d = dist2(loop[i], loop[chosen])
+            if d < bestD {
+                bestD = d
+                best = i
+            }
+        }
+        return best
+    }
+
     // MARK: Time estimation
 
     /// Fills in `duration` for every move using a trapezoidal velocity profile with cornering limits.
@@ -376,39 +757,68 @@ struct ToolPlanner {
             if l > 1e-6 { dirs[i] = d / l }
             prev = p
         }
-        let minJunction: Float = 5
-        func junction(_ i: Int) -> Float {
-            // speed carried from move i-1 into move i
-            guard i > 0, i < n, lens[i - 1] > 1e-6, lens[i] > 1e-6 else { return 0 }
-            let c = simd_dot(dirs[i - 1], dirs[i])
-            let vmin = Swift.min(moves[i - 1].feedrate, moves[i].feedrate)
-            if c > 0.9995 { return vmin }
-            let f = Swift.max(0, c)
-            return Swift.min(vmin, Swift.max(Swift.min(minJunction, vmin), vmin * f * f))
+        // Corner speed, Marlin "classic jerk" style: the velocity change across a junction may not exceed
+        // the printer's jerk, so v · |d₁ − d₂| ≤ jerk.
+        let jerk = Float(Swift.max(1, cfg.s.printer.jerk))
+        var vj = [Float](repeating: 0, count: n + 1)   // vj[i]: speed entering move i; vj[n] = 0
+        var acc = [Float](repeating: 1000, count: n)
+        let pr = cfg.s.printer
+        let zSpeed = Float(Swift.max(1, pr.maxZSpeed)), zAcc = Float(Swift.max(20, pr.maxZAcceleration))
+        let eAcc = Float(Swift.max(100, pr.maxRetractAcceleration))
+        var vmax = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            acc[i] = Float(Swift.max(50, cfg.acceleration(moves[i].feature, layer: layer)))
+            vmax[i] = Swift.max(0.1, moves[i].feedrate)
+            // A pure Z move (z-hop, layer change) is bound by the Z axis, not by the XY limits.
+            if lens[i] > 1e-6, abs(dirs[i].z) > 0.999 {
+                acc[i] = Swift.min(acc[i], zAcc)
+                vmax[i] = Swift.min(vmax[i], zSpeed)
+            }
+        }
+        // Firmware lets an axis start or stop instantly at up to the jerk speed, so a path begins and ends
+        // at that speed rather than at rest, and each axis may change by up to the jerk at a corner.
+        for i in 0...n {
+            let before = i > 0 && lens[i - 1] > 1e-6, after = i < n && lens[i] > 1e-6
+            if before && after {
+                let vmin = Swift.min(vmax[i - 1], vmax[i])
+                let d = dirs[i] - dirs[i - 1]
+                let dv = Swift.max(abs(d.x), abs(d.y), abs(d.z) * 20)
+                vj[i] = dv < 1e-4 ? vmin : Swift.min(vmin, jerk / dv)
+            } else if after {
+                vj[i] = Swift.min(vmax[i], abs(dirs[i].z) > 0.999 ? 0.4 : jerk)
+            } else if before {
+                vj[i] = Swift.min(vmax[i - 1], abs(dirs[i - 1].z) > 0.999 ? 0.4 : jerk)
+            }
+        }
+        // Look-ahead: a junction can be no faster than the moves either side can accelerate to or brake from.
+        for i in 0..<n where lens[i] > 1e-6 {
+            vj[i + 1] = Swift.min(vj[i + 1], (vj[i] * vj[i] + 2 * acc[i] * lens[i]).squareRoot())
+        }
+        for i in stride(from: n - 1, through: 0, by: -1) where lens[i] > 1e-6 {
+            vj[i] = Swift.min(vj[i], (vj[i + 1] * vj[i + 1] + 2 * acc[i] * lens[i]).squareRoot())
         }
         var total = 0.0
-        var vIn = Float(0)
         for i in 0..<n {
-            let v = Swift.max(0.1, moves[i].feedrate)
+            let v = vmax[i]
             let l = lens[i]
             var t: Float
             if l <= 1e-6 {
-                t = moves[i].e != 0 ? abs(moves[i].e) / v : 0
-                vIn = 0
+                // Retract / unretract: the extruder starts and stops, so short moves never reach full speed.
+                let d = abs(moves[i].e)
+                if d <= 0 { t = 0 }
+                else if v * v / eAcc >= d { t = 2 * (d / eAcc).squareRoot() }
+                else { t = d / v + v / eAcc }
             } else {
-                let a = Float(cfg.acceleration(moves[i].feature, layer: layer))
-                let v0 = Swift.min(vIn, v)
-                let v1 = Swift.min(junction(i + 1), v)
+                let a = acc[i]
+                let v0 = Swift.min(vj[i], v), v1 = Swift.min(vj[i + 1], v)
                 let da = (v * v - v0 * v0) / (2 * a), dd = (v * v - v1 * v1) / (2 * a)
                 if da + dd <= l {
                     t = (v - v0) / a + (v - v1) / a + (l - da - dd) / v
                 } else {
-                    let vp2 = (2 * a * l + v0 * v0 + v1 * v1) / 2
-                    let vp = Swift.max(Swift.max(v0, v1), vp2.squareRoot())
+                    let vp = Swift.max(Swift.max(v0, v1), ((2 * a * l + v0 * v0 + v1 * v1) / 2).squareRoot())
                     t = (vp - v0) / a + (vp - v1) / a
                     if t <= 0 { t = 2 * l / Swift.max(0.1, v0 + v1) }
                 }
-                vIn = v1
             }
             moves[i].duration = t
             total += Double(t)
@@ -422,6 +832,9 @@ struct ToolPlanner {
         var st = PrintStats()
         var lo = Vec2(.infinity, .infinity), hi = Vec2(-.infinity, -.infinity)
         var per = [FeatureStats](repeating: FeatureStats(), count: FeatureType.allCases.count)
+        let slots = cfg.s.filamentSlots
+        var byTool = [Double](repeating: 0, count: slots.count)
+        var lastTool: UInt8? = nil
         for layer in layers {
             var prev = layer.start
             for m in layer.moves {
@@ -440,10 +853,13 @@ struct ToolPlanner {
                 default:
                     per[k].filamentLength += Double(m.e)
                     st.filamentLength += Double(m.e)
+                    byTool[Swift.min(Int(m.tool), slots.count - 1)] += Double(m.e)
                     lo = simd_min(lo, simd_min(Vec2(Double(prev.x), Double(prev.y)), Vec2(Double(p.x), Double(p.y))))
                     hi = simd_max(hi, simd_max(Vec2(Double(prev.x), Double(prev.y)), Vec2(Double(p.x), Double(p.y))))
                 }
                 st.totalTime += Double(m.duration)
+                if let lt = lastTool, lt != m.tool { st.toolChangeCount += 1 }
+                lastTool = m.tool
                 prev = p
             }
             st.maxZ = Swift.max(st.maxZ, Double(layer.z))
@@ -453,9 +869,19 @@ struct ToolPlanner {
             if s.time > 0 || s.pathLength > 0 { st.perFeature[f] = s }
         }
         st.layerCount = layers.count
-        st.filamentVolume = st.filamentLength * cfg.filamentArea
-        st.filamentWeight = st.filamentVolume / 1000 * cfg.s.filament.density
-        st.cost = st.filamentWeight / 1000 * cfg.s.filament.costPerKg
+        st.filamentLengthByTool = byTool
+        st.filamentVolume = 0
+        st.filamentWeight = 0
+        st.cost = 0
+        for (t, f) in slots.enumerated() {
+            let r = f.diameter / 2
+            let volume = byTool[t] * .pi * r * r
+            let weight = volume / 1000 * f.density
+            st.filamentVolume += volume
+            st.filamentWeight += weight
+            st.filamentWeightByTool.append(weight)
+            st.cost += weight / 1000 * f.costPerKg
+        }
         if lo.x.isFinite {
             st.printMin = lo
             st.printMax = hi

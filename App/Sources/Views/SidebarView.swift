@@ -5,6 +5,7 @@ import SliceKit
 struct SidebarView: View {
     @EnvironmentObject private var state: AppState
     @State private var renamingID: UUID?
+    @State private var panelHeight: CGFloat = 330
 
     var body: some View {
         VStack(spacing: 0) {
@@ -18,6 +19,7 @@ struct SidebarView: View {
                 }
             }
             .listStyle(.sidebar)
+            .frame(minHeight: 110)
             .overlay {
                 if state.project.objects.isEmpty {
                     VStack(spacing: 6) {
@@ -38,7 +40,22 @@ struct SidebarView: View {
             }
 
             Divider()
-            TransformPanel()
+            // The panels keep their natural height while there is room and scroll when the window is short.
+            ScrollView {
+                VStack(spacing: 0) {
+                    TransformPanel()
+                    ObjectPropertiesPanel()
+                }
+                .background(GeometryReader { geo in
+                    Color.clear.preference(key: PanelHeightKey.self, value: geo.size.height.rounded(.up))
+                })
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .onPreferenceChange(PanelHeightKey.self) { height in
+                if height > 0, abs(height - panelHeight) > 0.5 { panelHeight = height }
+            }
+            .frame(maxHeight: panelHeight)
+            .layoutPriority(1)
         }
     }
 
@@ -50,6 +67,30 @@ struct SidebarView: View {
             if ids.count > 1 { state.duplicateSelection() } else { state.duplicate(object.id) }
         }
         Button(object.isVisible ? "Hide" : "Show") { state.setVisible(object.id, !object.isVisible) }
+        Divider()
+        Menu("Type") {
+            ForEach(ObjectRole.allCases, id: \.self) { role in
+                Toggle(role.displayName, isOn: Binding(get: { object.role == role },
+                                                       set: { if $0 { state.setRole(role, ids: ids) } }))
+            }
+        }
+        if object.role == .model && state.filamentSlots.count > 1 {
+            Menu("Filament") {
+                ForEach(Array(state.filamentSlots.enumerated()), id: \.offset) { index, filament in
+                    Toggle(isOn: Binding(get: { object.extruder == index },
+                                         set: { if $0 { state.setExtruder(index, ids: ids) } })) {
+                        Label {
+                            Text("\(index + 1) · \(filament.name)")
+                        } icon: {
+                            Image(nsImage: swatchImage(hex: filament.colorHex))
+                        }
+                    }
+                }
+            }
+        }
+        if !object.overrides.isEmpty {
+            Button("Remove Overrides") { state.clearOverrides(ids: ids) }
+        }
         Divider()
         Button("Lay Flat") { state.layFlat(ids: ids) }
         Button("Centre on Bed") { state.centerOnBed(ids: ids) }
@@ -74,9 +115,11 @@ private struct ObjectRow: View {
     var body: some View {
         let inBounds = state.isInsideBuildVolume(object)
         HStack(spacing: 8) {
-            Image(systemName: "cube.fill")
-                .foregroundStyle(Color(hex: object.colorHex ?? state.project.settings.filament.colorHex))
+            Image(systemName: object.role.symbol)
+                .foregroundStyle(object.role == .model ? Color(hex: state.displayColorHex(for: object)) : Color.secondary)
                 .opacity(object.isVisible ? 1 : 0.35)
+                .frame(width: 18)
+                .help(object.role.displayName)
             VStack(alignment: .leading, spacing: 1) {
                 if renamingID == object.id {
                     TextField("Name", text: $draftName)
@@ -96,12 +139,34 @@ private struct ObjectRow: View {
                         .truncationMode(.middle)
                         .opacity(object.isVisible ? 1 : 0.5)
                 }
-                Text(Fmt.size(state.worldBounds(of: object).size))
+                Text(object.role == .model
+                     ? Fmt.size(state.worldBounds(of: object).size)
+                     : "\(object.role.displayName) · \(Fmt.size(state.worldBounds(of: object).size))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
+            if !object.paint.isEmpty {
+                Image(systemName: "paintbrush.pointed.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Has painted supports or seams")
+                    .accessibilityLabel("Painted")
+            }
+            if !object.overrides.isEmpty {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Has its own settings")
+                    .accessibilityLabel("Has overrides")
+            }
+            if object.role == .model && state.filamentSlots.count > 1 {
+                let slot = min(max(0, object.extruder), state.filamentSlots.count - 1)
+                Image(nsImage: slotBadgeImage(hex: state.filamentSlots[slot].colorHex, number: slot + 1, diameter: 14))
+                    .help("Filament \(slot + 1): \(state.filamentSlots[slot].name)")
+                    .accessibilityLabel("Filament \(slot + 1)")
+            }
             if !inBounds && object.isVisible {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.yellow)
@@ -127,6 +192,13 @@ private struct ObjectRow: View {
         guard renamingID == object.id else { return }
         state.rename(object.id, to: draftName)
         renamingID = nil
+    }
+}
+
+private struct PanelHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 

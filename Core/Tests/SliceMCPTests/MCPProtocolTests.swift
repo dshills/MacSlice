@@ -108,6 +108,8 @@ final class MCPProtocolTests: XCTestCase {
             "import_model", "list_primitives", "add_primitive", "transform_object", "duplicate_object",
             "remove_object", "clear_objects", "arrange_objects", "lay_flat", "analyze_object",
             "slice", "get_slice_report", "get_layer", "export_gcode", "get_gcode_excerpt", "render_view",
+            "set_object_properties", "set_filament_slots", "list_calibrations", "run_calibration",
+            "save_project", "open_project",
         ]
         XCTAssertEqual(Set(names), expected)
         for tool in tools {
