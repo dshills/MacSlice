@@ -141,6 +141,7 @@ final class TimeEstimateTests: XCTestCase {
         XCTAssertEqual(mk3s.retractAccel, 1250)
         XCTAssertNil(mk3s.squareCornerVelocity)
         XCTAssertEqual(MotionLimits(printer: ProfileLibrary.printer(id: "voron-24-350")!).squareCornerVelocity, 5)
+        XCTAssertEqual(MotionLimits(printer: ProfileLibrary.printer(id: "voron-v02")!).squareCornerVelocity, 6)
     }
 
     func testEstimateRunsMovesThroughThePlanner() {
@@ -458,6 +459,238 @@ final class TimeEstimateTests: XCTestCase {
                          name, limits.maxFeed.x, limits.maxAccel.x, limits.maxFeed.z, limits.maxAccel.z, limits.maxFeed.w,
                          Swift.min(limits.retractAccel, limits.maxAccel.w)))
         }
+    }
+
+    // MARK: Arcs
+
+    /// The chords of an arc about `centre`, as `count` equal turns: what the firmware queues.
+    func chords(from a: SIMD2<Double>, centre c: SIMD2<Double>, sweep: Double, count: Int, z: Float = 0, e: Float = 0,
+                feed: Float, accel: Float = 1000) -> [MotionBlock] {
+        var out: [MotionBlock] = []
+        var from = a
+        for i in 1...count {
+            let t = sweep * Double(i) / Double(count)
+            let r = a - c
+            let p = c + SIMD2(r.x * cos(t) - r.y * sin(t), r.x * sin(t) + r.y * cos(t))
+            out.append(block(Float(p.x - from.x), Float(p.y - from.y), z / Float(count), e: e / Float(count), feed: feed, accel: accel))
+            from = p
+        }
+        return out
+    }
+
+    func testFirmwareSegmentCounts() {
+        let full = 2 * Double.pi
+        // Radius 10: 62.83 mm round. Marlin's 72-per-circle minimum wins over 1 mm segments; Prusa's
+        // 20-per-circle would give 3.14 mm, capped at 1 mm, rounded up; Klipper rounds 1 mm segments down.
+        XCTAssertEqual(ArcSegmentation.marlinStock.count(radius: 10, sweep: full, linear: 0), 72)
+        XCTAssertEqual(ArcSegmentation.prusaMK3Stock.count(radius: 10, sweep: -full, linear: 0), 63)
+        XCTAssertEqual(ArcSegmentation.klipperStock.count(radius: 10, sweep: full, linear: 0), 62)
+        // A quarter of it: 15.71 mm. Marlin: 18 (a quarter of 72); Prusa: 16; Klipper: 15.
+        XCTAssertEqual(ArcSegmentation.marlinStock.count(radius: 10, sweep: full / 4, linear: 0), 18)
+        XCTAssertEqual(ArcSegmentation.prusaMK3Stock.count(radius: 10, sweep: full / 4, linear: 0), 16)
+        XCTAssertEqual(ArcSegmentation.klipperStock.count(radius: 10, sweep: -full / 4, linear: 0), 15)
+        // Radius 50: 314.16 mm round, 1 mm segments everywhere. Marlin and Prusa round up so that none is
+        // over 1 mm (315); Klipper rounds down (314).
+        XCTAssertEqual(ArcSegmentation.marlinStock.count(radius: 50, sweep: full, linear: 0), 315)
+        XCTAssertEqual(ArcSegmentation.prusaMK3Stock.count(radius: 50, sweep: full, linear: 0), 315)
+        XCTAssertEqual(ArcSegmentation.klipperStock.count(radius: 50, sweep: full, linear: 0), 314)
+        // Radius 1: 6.28 mm round. Marlin's 72 would be 0.087 mm each, under its 0.1 mm floor: 62.
+        // Prusa: 20 per circle is 0.31 mm, raised to its 0.5 mm floor: 13. Klipper: 6.
+        XCTAssertEqual(ArcSegmentation.marlinStock.count(radius: 1, sweep: full, linear: 0), 62)
+        XCTAssertEqual(ArcSegmentation.prusaMK3Stock.count(radius: 1, sweep: full, linear: 0), 13)
+        XCTAssertEqual(ArcSegmentation.klipperStock.count(radius: 1, sweep: full, linear: 0), 6)
+        // Shorter than one segment: a single straight move.
+        XCTAssertEqual(ArcSegmentation.klipperStock.count(radius: 5, sweep: 0.1, linear: 0), 1)
+        // A helix: Klipper and Prusa count the rise (hypot(15.71, 12) = 19.77), Marlin does not.
+        XCTAssertEqual(ArcSegmentation.klipperStock.count(radius: 10, sweep: full / 4, linear: 12), 19)
+        XCTAssertEqual(ArcSegmentation.prusaMK3Stock.count(radius: 10, sweep: full / 4, linear: 12), 20)
+        XCTAssertEqual(ArcSegmentation.marlinStock.count(radius: 10, sweep: full / 4, linear: 12), 18)
+        // Which rule a printer gets.
+        XCTAssertEqual(ArcSegmentation.of(ProfileLibrary.printer(id: "prusa-mk3s")!), .prusaMK3Stock)
+        XCTAssertEqual(ArcSegmentation.of(ProfileLibrary.printer(id: "prusa-mk4s")!), .marlinStock)
+        XCTAssertEqual(ArcSegmentation.of(ProfileLibrary.printer(id: "voron-24-350")!), .klipperStock)
+    }
+
+    func testQuarterCircleIsTimedAlongTheArc() {
+        // Counter-clockwise from (10, 0) to (0, 10) about the origin at 10 mm/s: 15.708 mm of arc.
+        let g = gcodeSeconds("G92 X10 Y0\nG3 X0 Y10 I-10 J0 F600")
+        XCTAssertEqual(g.arcCount, 1)
+        XCTAssertEqual(g.arcLength, 5 * Double.pi, accuracy: 1e-4)
+        XCTAssertEqual(g.position, SIMD3(0, 10, 0))
+        // Marlin runs it as 18 chords of 5° (0.8724 mm each, 15.703 mm together). The corners are too
+        // shallow to slow down for: from the 8 mm/s jerk speed up to 10 mm/s and back takes 0.002 s and
+        // 0.018 mm at each end, the rest runs at 10 mm/s.
+        let chord = 2 * 10 * sin(Double.pi / 72)
+        let byHand = 2 * 0.002 + (18 * chord - 2 * 0.018) / 10
+        XCTAssertEqual(g.seconds, byHand, accuracy: 1e-4)
+        XCTAssertEqual(g.seconds, 1.5707, accuracy: 2e-4)
+        let queued = times(chords(from: SIMD2(10, 0), centre: SIMD2(0, 0), sweep: Double.pi / 2, count: 18, feed: 10))
+        XCTAssertEqual(g.seconds, queued.total, accuracy: 1e-5)
+        // The straight line between the ends is 14.142 mm: timing the arc as its chord would be 10 % short.
+        XCTAssertGreaterThan(g.seconds, 1.1 * gcodeSeconds("G92 X10 Y0\nG1 X0 Y10 F600").seconds)
+
+        // The same arc clockwise the long way round is three quarters of the circle.
+        let long = gcodeSeconds("G92 X10 Y0\nG2 X0 Y10 I-10 J0 F600")
+        XCTAssertEqual(long.arcLength, 15 * Double.pi, accuracy: 1e-4)
+        XCTAssertEqual(long.seconds, 4.7104, accuracy: 2e-3)
+    }
+
+    func testFullCircleIsTimedAlongTheArc() {
+        // Start and end at the same point: a whole circle of radius 10, 62.832 mm, at 20 mm/s.
+        let g = gcodeSeconds("G92 X10 Y0\nG2 X10 Y0 I-10 J0 F1200")
+        XCTAssertEqual(g.arcCount, 1)
+        XCTAssertEqual(g.arcLength, 20 * Double.pi, accuracy: 1e-4)
+        XCTAssertEqual(g.position, SIMD3(10, 0, 0))
+        // 72 chords of 0.8724 mm; 8 → 20 mm/s takes 0.012 s and 0.168 mm at each end.
+        let byHand = 2 * 0.012 + (72 * 2 * 10 * sin(Double.pi / 72) - 2 * 0.168) / 20
+        XCTAssertEqual(g.seconds, byHand, accuracy: 2e-4)
+        XCTAssertEqual(g.seconds, 3.1478, accuracy: 5e-4)
+        // As a chord it would have no length at all.
+        XCTAssertEqual(gcodeSeconds("G92 X10 Y0\nG1 X10 Y0 F1200").seconds, 0)
+
+        // Klipper cuts the same circle into 62 chords and starts and stops it at rest.
+        let k = gcodeSeconds("G92 X10 Y0\nG2 X10 Y0 I-10 J0 F1200", limits: Self.klipper, accel: 5000)
+        let queued = times(chords(from: SIMD2(10, 0), centre: SIMD2(0, 0), sweep: -2 * Double.pi, count: 62, feed: 20, accel: 5000),
+                           limits: Self.klipper)
+        XCTAssertEqual(k.seconds, queued.total, accuracy: 1e-5)
+        XCTAssertGreaterThan(k.seconds, 20 * Double.pi / 20 * 0.99)
+
+        // Prusa's MK3 firmware: 63 chords.
+        var p = GCodeMotion(limits: Self.mk3s, accel: 1000)
+        p.arcs = .prusaMK3Stock
+        p.run("G92 X10 Y0\nG2 X10 Y0 I-10 J0 F1200")
+        p.finish()
+        XCTAssertEqual(p.seconds, times(chords(from: SIMD2(10, 0), centre: SIMD2(0, 0), sweep: -2 * Double.pi, count: 63, feed: 20)).total,
+                       accuracy: 1e-5)
+    }
+
+    func testRadiusFormFindsTheCentre() {
+        // Clockwise from (0, 0) to (10, 10) with R10: the centre is (10, 0) and the arc a quarter turn.
+        let short = ArcPath(from: SIMD2(0, 0), to: SIMD2(10, 10), radius: 10, clockwise: true)!
+        XCTAssertEqual(short.centre.x, 10, accuracy: 1e-9)
+        XCTAssertEqual(short.centre.y, 0, accuracy: 1e-9)
+        XCTAssertEqual(short.sweep, -Double.pi / 2, accuracy: 1e-9)
+        // A negative radius takes the long way round the other centre, (0, 10): three quarters.
+        let long = ArcPath(from: SIMD2(0, 0), to: SIMD2(10, 10), radius: -10, clockwise: true)!
+        XCTAssertEqual(long.centre.x, 0, accuracy: 1e-9)
+        XCTAssertEqual(long.centre.y, 10, accuracy: 1e-9)
+        XCTAssertEqual(long.sweep, -1.5 * Double.pi, accuracy: 1e-9)
+        // Counter-clockwise mirrors it.
+        let ccw = ArcPath(from: SIMD2(0, 0), to: SIMD2(10, 10), radius: 10, clockwise: false)!
+        XCTAssertEqual(ccw.centre.x, 0, accuracy: 1e-9)
+        XCTAssertEqual(ccw.centre.y, 10, accuracy: 1e-9)
+        XCTAssertEqual(ccw.sweep, Double.pi / 2, accuracy: 1e-9)
+        // A radius too short to span the ends becomes a half circle on the chord.
+        let tight = ArcPath(from: SIMD2(0, 0), to: SIMD2(10, 0), radius: 2, clockwise: false)!
+        XCTAssertEqual(tight.radius, 5, accuracy: 1e-9)
+        XCTAssertEqual(abs(tight.sweep), Double.pi, accuracy: 1e-9)
+
+        // Through the interpreter the R and I/J forms of one arc take the same time.
+        let r = gcodeSeconds("G1 X0 Y0 F600\nG2 X10 Y10 R10 E1")
+        let ij = gcodeSeconds("G1 X0 Y0 F600\nG2 X10 Y10 I10 J0 E1")
+        XCTAssertEqual(r.arcLength, 5 * Double.pi, accuracy: 1e-4)
+        XCTAssertEqual(r.seconds, ij.seconds, accuracy: 1e-5)
+        XCTAssertEqual(r.seconds, 1.5707, accuracy: 2e-4)
+        // Neither a radius nor a centre: the firmware rejects the line and the head stays put.
+        let bad = gcodeSeconds("G2 X10 Y10 F600")
+        XCTAssertEqual(bad.seconds, 0)
+        XCTAssertEqual(bad.position, SIMD3(0, 0, 0))
+    }
+
+    func testHelicalArcSharesTheRiseAmongItsSegments() {
+        // A quarter turn of radius 10 that climbs 2 mm and feeds 1 mm of filament, at 10 mm/s.
+        let g = gcodeSeconds("G92 X10 Y0 Z1\nM83\nG3 X0 Y10 Z3 I-10 J0 E1 F600")
+        XCTAssertEqual(g.position, SIMD3(0, 10, 3))
+        XCTAssertEqual(g.arcLength, 5 * Double.pi, accuracy: 1e-4)
+        // Marlin: 18 segments whatever the rise, each with a 1/18 share of Z and E.
+        let queued = times(chords(from: SIMD2(10, 0), centre: SIMD2(0, 0), sweep: Double.pi / 2, count: 18, z: 2, e: 1, feed: 10))
+        XCTAssertEqual(g.seconds, queued.total, accuracy: 1e-5)
+        // The path is hypot(15.70, 2) = 15.83 mm long, and the Z axis (0.4 mm/s jerk) makes it start
+        // and stop slower than a flat arc does.
+        XCTAssertGreaterThan(g.seconds, 15.83 / 10)
+        XCTAssertGreaterThan(g.seconds, gcodeSeconds("G92 X10 Y0\nG3 X0 Y10 I-10 J0 F600").seconds)
+        // Klipper counts the rise: 15 segments.
+        let k = gcodeSeconds("G92 X10 Y0 Z1\nM83\nG3 X0 Y10 Z3 I-10 J0 E1 F600", limits: Self.klipper, accel: 5000)
+        let kq = times(chords(from: SIMD2(10, 0), centre: SIMD2(0, 0), sweep: Double.pi / 2, count: 15, z: 2, e: 1, feed: 10, accel: 5000),
+                       limits: Self.klipper)
+        XCTAssertEqual(k.seconds, kq.total, accuracy: 1e-5)
+        // In another plane an arc is still timed as its chord.
+        let xz = gcodeSeconds("G18\nG92 X10 Y0\nG3 X0 Y10 I-10 J0 F600")
+        XCTAssertEqual(xz.arcCount, 0)
+        XCTAssertEqual(xz.seconds, gcodeSeconds("G92 X10 Y0\nG1 X0 Y10 F600").seconds, accuracy: 1e-6)
+    }
+
+    func testArcFittedEstimateDescribesTheArcsThatAreWritten() throws {
+        for id in ["prusa-mk3s", "voron-24-350", "creality-ender3-v3-se"] {
+            var settings = Self.arcSettings(printer: id)
+            settings.process.arcFitting = true
+            var model = ProjectModel(settings: settings)
+            model.addMesh(Primitives.cylinder(radius: 12, height: 6, segments: 96), name: "cylinder")
+            let r = try SliceEngine.slice(objects: model.objects, settings: model.settings)
+            let text = GCodeWriter.gcode(for: r)
+            let whole = Self.interpret(text, printer: settings.printer)
+            XCTAssertGreaterThan(whole.arcCount, 100, id)
+            // The reported time is the time of the file as the firmware runs it, arcs included.
+            XCTAssertEqual(r.stats.totalTime, whole.seconds, accuracy: whole.seconds * 0.001, id)
+            // Every move still carries its share, and the shares add up to the total.
+            let moves = r.layers.reduce(0.0) { sum, layer in sum + layer.moves.reduce(0.0) { $0 + Double($1.duration) } }
+            XCTAssertEqual(r.stats.totalTime, moves + r.stats.startGCodeTime + r.stats.endGCodeTime, accuracy: 0.05, id)
+            for layer in r.layers {
+                for m in layer.moves where m.feature.isExtrusion { XCTAssertGreaterThanOrEqual(m.duration, 0) }
+            }
+            // The polyline the arcs replace is not what is timed: with fitting off the walls of a
+            // 96-sided cylinder run as 0.79 mm facets, not as the firmware's own segments.
+            settings.process.arcFitting = false
+            var plain = ProjectModel(settings: settings)
+            plain.addMesh(Primitives.cylinder(radius: 12, height: 6, segments: 96), name: "cylinder")
+            let p = try SliceEngine.slice(objects: plain.objects, settings: plain.settings)
+            let plainWhole = Self.interpret(GCodeWriter.gcode(for: p), printer: settings.printer)
+            XCTAssertEqual(plainWhole.arcCount, 0, id)
+            XCTAssertEqual(p.stats.totalTime, plainWhole.seconds, accuracy: plainWhole.seconds * 0.001, id)
+        }
+    }
+
+    /// Prints what the engine reports for arc-fitted slices next to the planner run over the emitted
+    /// G-code. `MACSLICE_ARC_STL=/a.stl,/b.stl [MACSLICE_ARC_PRINTERS=prusa-mk3s,voron-24-350] swift test --filter testArcFittingHarness`
+    func testArcFittingHarness() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let list = env["MACSLICE_ARC_STL"], !list.isEmpty else {
+            throw XCTSkip("set MACSLICE_ARC_STL to compare arc-fitted estimates with the planner run on the G-code")
+        }
+        for id in (env["MACSLICE_ARC_PRINTERS"] ?? "prusa-mk3s,voron-24-350").split(separator: ",") {
+            for path in list.split(separator: ",") {
+                let url = URL(fileURLWithPath: String(path))
+                for fitted in [false, true] {
+                    var settings = Self.arcSettings(printer: String(id))
+                    settings.process.arcFitting = fitted
+                    var model = ProjectModel(settings: settings)
+                    for mesh in try MeshIO.load(url: url) { model.addMesh(mesh, name: mesh.name) }
+                    let t0 = Date()
+                    let r = try SliceEngine.slice(objects: model.objects, settings: model.settings)
+                    let took = Date().timeIntervalSince(t0)
+                    let whole = Self.interpret(GCodeWriter.gcode(for: r), printer: settings.printer)
+                    print(String(format: "ARC %@ %@ fitted=%d reported=%.3f on-gcode=%.3f diff=%+.3f%% arcs=%d arc-mm=%.0f slice=%.2fs",
+                                 String(id), url.deletingPathExtension().lastPathComponent, fitted ? 1 : 0, r.stats.totalTime,
+                                 whole.seconds, (r.stats.totalTime / whole.seconds - 1) * 100, whole.arcCount, whole.arcLength, took))
+                }
+            }
+        }
+    }
+
+    static func arcSettings(printer id: String) -> PrintSettings {
+        let mk3s = id == "prusa-mk3s"
+        return PrintSettings(printer: ProfileLibrary.printer(id: id)!,
+                             filament: ProfileLibrary.filaments.first { $0.id == (mk3s ? "prusament-pla" : "pla") }!,
+                             process: ProfileLibrary.processes.first { $0.id == (mk3s ? "mk3s-quality-020" : "std-020") }!)
+    }
+
+    /// The whole G-code file through the planner, as the printer's firmware would run it.
+    static func interpret(_ text: String, printer: PrinterProfile) -> GCodeMotion {
+        var m = GCodeMotion(limits: MotionLimits(printer: printer), accel: Float(printer.maxAcceleration))
+        m.arcs = ArcSegmentation.of(printer)
+        m.run(text)
+        m.finish()
+        return m
     }
 
     // MARK: Comparison harness

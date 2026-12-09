@@ -63,6 +63,35 @@ final class InfillAnchorTests: XCTestCase {
         return Region(polygons: [outer, hole])
     }
 
+    /// Outline of a gear: `teeth` narrow teeth from the root circle out to the tip circle,
+    /// counter-clockwise about the origin. Inside two walls a tooth is about a millimetre wide.
+    static func gearOutline(teeth: Int = 12, root: Double = 13, tip: Double = 18) -> [SIMD2<Double>] {
+        var outline: [SIMD2<Double>] = []
+        let step = 2 * Double.pi / Double(teeth)
+        for k in 0..<teeth {
+            for (f, r) in [(0.0, root), (0.30, root), (0.40, tip), (0.60, tip), (0.70, root)] {
+                let a = (Double(k) + f) * step
+                outline.append(SIMD2(r * cos(a), r * sin(a)))
+            }
+        }
+        return outline
+    }
+
+    /// A prism over an outline that can be seen whole from the origin (its caps fan out from there).
+    static func starPrism(_ outline: [SIMD2<Double>], height: Double) -> [Vec3] {
+        var soup: [Vec3] = []
+        func v(_ p: SIMD2<Double>, _ z: Double) -> Vec3 { Vec3(Float(p.x), Float(p.y), Float(z)) }
+        let c = SIMD2<Double>(0, 0)
+        for i in 0..<outline.count {
+            let a = outline[i], b = outline[(i + 1) % outline.count]
+            soup += [v(c, height), v(a, height), v(b, height)]
+            soup += [v(c, 0), v(b, 0), v(a, 0)]
+            soup += [v(a, 0), v(b, 0), v(b, height)]
+            soup += [v(a, 0), v(b, height), v(a, height)]
+        }
+        return soup
+    }
+
     // MARK: Boundary lookup
 
     func testContourIndexLocatesAndWalks() {
@@ -116,6 +145,96 @@ final class InfillAnchorTests: XCTestCase {
         let kept = Fill.anchor(loose, contours: [square], lane: 0.4, maxConnect: 50, hook: 2)
         XCTAssertEqual(kept.count, 1)
         XCTAssertEqual(Self.length(kept), Self.length(loose), accuracy: 1e-9)
+    }
+
+    /// The boundary is closed to anchors where an infill line runs beside it, whichever line that is.
+    func testBoundaryBesideAnInfillLineIsClosedToAnchors() {
+        let square: [Vec2] = [Vec2(0, 0), Vec2(10, 0), Vec2(10, 10), Vec2(0, 10)]
+        // One line 0.2 mm inside the left wall, one through the middle.
+        let lines: [[Vec2]] = [[Vec2(0.2, 0), Vec2(0.2, 10)], [Vec2(5, 0), Vec2(5, 10)]]
+        let touched = Fill.touchedStretches(lines: lines, contours: [square], used: [true], clip: 1.0, near: 0.3)
+        XCTAssertEqual(touched.count, 1)
+        // The left wall runs from (0, 10) at 30 mm round the square to (0, 0) at 40 mm. The line lies
+        // beside it except for its last millimetre at either end, which does not count.
+        let ts = touched[0]
+        XCTAssertFalse(ts.isEmpty)
+        XCTAssertEqual(ts.min() ?? 0, 30.8, accuracy: 0.2)
+        XCTAssertEqual(ts.max() ?? 0, 39.2, accuracy: 0.2)
+        XCTAssertEqual(ts, ts.sorted())
+        XCTAssertTrue(Fill.touchedStretches(lines: lines, contours: [square], used: [false], clip: 1.0, near: 0.3)[0].isEmpty)
+        XCTAssertTrue(Fill.touchedStretches(lines: [lines[1]], contours: [square], used: [true], clip: 1.0, near: 0.3)[0].isEmpty)
+
+        // Anchored: the two lines still join along the bottom or the top, and no anchor runs down the
+        // left wall, where it would be printed onto the first line.
+        let anchored = Fill.anchor(lines, contours: [square], lane: 0.4, maxConnect: 50, hook: 2.4, sliver: 0)
+        XCTAssertEqual(anchored.count, 1, "the lines are joined")
+        for path in anchored {
+            for p in path where p.x < 0.05 {
+                XCTAssertFalse(p.y > 1.2 && p.y < 8.8, "an anchor runs along the wall beside the line, to \(p)")
+            }
+        }
+    }
+
+    /// In the narrow teeth of a gear the curved patterns come in short pieces. Each one that is long
+    /// enough to print is kept and hooked to the wall: there is no other infill in a tooth.
+    func testCurvedPatternsKeepTheirPiecesInNarrowTeeth() {
+        let width = 0.45, lane = 0.407
+        let outline = Self.gearOutline().map { Vec2($0.x, $0.y) }
+        // Inside two walls, then half a lane further in for the anchors' centre line.
+        let area = Region(polygons: [outline]).offset(-(2 * width - 0.1))
+        let lanes = area.offset(-lane / 2).polygons(minArea: 0.2)
+        XCTAssertEqual(lanes.count, 1)
+        let edges = EdgeSet(polygons: lanes)
+        let rootInside = 13 - 2 * width
+        func inTooth(_ p: Vec2) -> Bool { (p.x * p.x + p.y * p.y).squareRoot() > rootInside + 0.3 }
+        func toothLength(_ paths: [[Vec2]]) -> Double {
+            var sum = 0.0
+            for path in paths where path.count >= 2 {
+                for k in 1..<path.count where inTooth((path[k - 1] + path[k]) * 0.5) { sum += dist(path[k - 1], path[k]) }
+            }
+            return sum
+        }
+        func distance(_ p: Vec2, to paths: [[Vec2]]) -> Double {
+            var best = Double.infinity
+            for path in paths where path.count >= 2 {
+                for k in 1..<path.count {
+                    let a = path[k - 1], ab = path[k] - a
+                    let len2 = dot2(ab, ab)
+                    let f = len2 < 1e-18 ? 0 : Swift.max(0, Swift.min(1, dot2(p - a, ab) / len2))
+                    best = Swift.min(best, dist(p, a + ab * f))
+                }
+            }
+            return best
+        }
+        var report = ""
+        for pattern in [InfillPattern.gyroid, .honeycomb] {
+            var pieces = 0, toothPieces = 0, dropped = 0
+            var patternInTeeth = 0.0, printedInTeeth = 0.0
+            for layer in 0..<30 {
+                func fill(anchored: Bool) -> [[Vec2]] {
+                    Fill.sparse(pattern: pattern, region: area, polygons: lanes, edges: edges, lineSpacing: width / 0.15,
+                                baseAngle: .pi / 4, layerIndex: layer, z: 0.2 * Double(layer + 1),
+                                anchorWidth: anchored ? width : 0, lane: lane)
+                }
+                let plain = fill(anchored: false), anchored = fill(anchored: true)
+                for piece in plain where piece.count >= 2 {
+                    pieces += 1
+                    let mid = (piece[0] + piece[1]) * 0.5
+                    if inTooth(mid) { toothPieces += 1 }
+                    if distance(mid, to: anchored) > 1e-6 { dropped += 1 }
+                    XCTAssertGreaterThan(openLength(piece), 0.8 * lane - 1e-9)
+                }
+                patternInTeeth += toothLength(plain)
+                printedInTeeth += toothLength(anchored)
+            }
+            XCTAssertEqual(dropped, 0, "\(pattern): pieces of the pattern left out")
+            XCTAssertGreaterThan(toothPieces, 30, "\(pattern): the test area has no infill in its teeth")
+            // The hooks and joints in the teeth come on top of the pattern there.
+            XCTAssertGreaterThan(printedInTeeth, patternInTeeth * 1.5, "\(pattern): teeth are not anchored")
+            report += String(format: "  %@: %d pieces (%d in teeth), pattern in teeth %.0f mm, printed there %.0f mm\n",
+                             "\(pattern)", pieces, toothPieces, patternInTeeth, printedInTeeth)
+        }
+        print("gear teeth over 30 layers:\n" + report)
     }
 
     /// Every anchored pattern stays inside the area it fills, keeps all of its lines, adds no more than

@@ -488,6 +488,12 @@ enum Fill {
     /// Length of the hook that ties an unjoined infill line end to the wall, in line spacings (the
     /// centre distance of fused lines), which is the unit PrusaSlicer's 600 % anchor comes out in.
     static let anchorHookWidths = 6.0
+    /// A straight infill line shorter than this many line spacings that lies against the wall along
+    /// its whole length (it clips a corner) is not printed. See `anchor`.
+    static let anchorSliverWidths = 1.2
+    /// A joint no longer than this share of a hook is made even along a stretch of wall that an
+    /// infill line runs beside.
+    static let anchorShortJoint = 0.5
     /// The gyroid's period in units of the plain-line spacing (line width / density). At 2.44 its line
     /// length per area equals that of parallel lines one line width wide; PrusaSlicer spaces by the
     /// narrower flow spacing instead, which makes its gyroid about 5 % denser, and 2.33 matches that.
@@ -515,11 +521,16 @@ enum Fill {
                        anchorWidth: Double = 0, lane: Double = 0, origin: Vec2 = Vec2(0, 0)) -> [[Vec2]] {
         let anchored = anchorWidth > 0
         let fused = lane > 0 ? lane : anchorWidth
-        func finish(_ raw: [[Vec2]], avoidOwnLine: Bool = true) -> [[Vec2]] {
+        // Straight lines that only clip a corner are left out; a curved pattern keeps every piece
+        // that survived clipping, because in a narrow place (a gear tooth, a thin wall) such a piece
+        // and its hooks are all the infill there is.
+        func finish(_ raw: [[Vec2]], avoidLines: Bool = true, sliver: Double = anchorSliverWidths) -> [[Vec2]] {
             guard anchored else { return raw }
             return anchor(raw, contours: polygons, lane: fused, maxConnect: anchorMaxConnect,
-                          hook: anchorHookWidths * fused, avoidOwnLine: avoidOwnLine)
+                          hook: anchorHookWidths * fused, avoidLines: avoidLines, sliver: sliver)
         }
+        // Shortest piece of a curved pattern worth printing: 0.8 line spacings, as in PrusaSlicer.
+        let minPiece = fused > 0 ? 0.8 * fused : 0.6
         /// Scan-line offset that puts a line of direction `angle` through the origin.
         func through(_ angle: Double) -> Double { -origin.x * sin(angle) + origin.y * cos(angle) }
         let connect = boundaryConnector(edges)
@@ -527,7 +538,7 @@ enum Fill {
         case .lines:
             let ang = baseAngle + (layerIndex % 2 == 0 ? 0 : .pi / 2)
             let rows = scan(polygons: polygons, angle: ang, spacing: s, phase: through(ang), minLength: 0.4)
-            if anchored { return finish(lines(rows), avoidOwnLine: false) }
+            if anchored { return finish(lines(rows), avoidLines: false) }
             return link(rows, maxConnect: s * 2.2, monotonic: false, canConnect: connect)
         case .grid:
             var out: [[Vec2]] = []
@@ -574,7 +585,7 @@ enum Fill {
             let centre = Vec2(0, 2 * side)          // a hexagon centre of the pattern as generated
             let b = frame.localBounds(polygons).offsetBy(dx: centre.x, dy: centre.y)
             let snakes = honeycomb(bounds: b, side: side, gap: fused > 0 ? fused : Swift.min(0.5, s * 0.3))
-            return finish(clipAll(snakes.map { $0.map { frame.world($0 - centre) } }, edges))
+            return finish(clipAll(snakes.map { $0.map { frame.world($0 - centre) } }, edges, minLength: minPiece), sliver: 0)
         case .gyroid:
             // The surface sin y·cos x + sin x·cos z + sin z·cos y = 0 about the origin, which is the
             // generator's own surface moved a quarter period along each axis.
@@ -583,7 +594,7 @@ enum Fill {
             let frame = PatternFrame(origin: origin, angle: baseAngle - .pi / 4)
             let b = frame.localBounds(polygons).offsetBy(dx: -q, dy: -q)
             let waves = gyroid(bounds: b, period: period, z: z - q)
-            return finish(clipAll(waves.map { $0.map { frame.world(Vec2($0.x + q, $0.y + q)) } }, edges))
+            return finish(clipAll(waves.map { $0.map { frame.world(Vec2($0.x + q, $0.y + q)) } }, edges, minLength: minPiece), sliver: 0)
         }
     }
 
@@ -654,23 +665,26 @@ enum Fill {
     /// ends, joints never overlap one another, never leave the region and never cross a wall.
     ///
     /// A line that meets the wall at a shallow angle runs beside the wall for a while before it gets
-    /// there. A joint or hook laid along that stretch would be printed on top of the line itself, so
-    /// with `avoidOwnLine` the boundary is closed to anchors wherever the line an end belongs to is
-    /// nearer than a fused line (the last bit of the line, where every anchor has to turn into it,
-    /// does not count). PrusaSlicer's triangles show the same rule. Plain lines are exempt: where a
-    /// wall runs within about 28° of them every one of their joints would be refused, and the zig-zag
-    /// would fall apart into single lines.
+    /// there, and in a narrow place (a gear tooth, the gap between a hole and the outside) a line can
+    /// run beside a wall it never meets. A joint or hook laid along such a stretch would be printed
+    /// on top of that line, so with `avoidLines` the boundary is closed to anchors wherever any infill
+    /// line is nearer than a fused line (the last bit of each line, where every anchor has to turn
+    /// into it, does not count). A hook stops where the closed stretch begins, and a joint is not
+    /// made across one unless it is very short (`anchorShortJoint`). PrusaSlicer's output shows the
+    /// same behaviour. Plain lines are exempt: where a wall runs within about 28° of them every one of
+    /// their joints would be refused, and the zig-zag would fall apart into single lines.
     /// - Parameters:
     ///   - contours: boundary of the region the lines were clipped to (outer loops and holes).
     ///   - lane: clearance a hook keeps from the next line end, the centre distance of fused lines.
     ///   - maxConnect: longest stretch of contour a joint may follow.
     ///   - hook: length of the hook on an unpaired end.
-    ///
-    /// A short line that only cuts off a sliver of the area thinner than a fused line (it clips a
-    /// corner, or just grazes the boundary) is left out: it would lie against the wall along its
-    /// whole length, and anchoring it would spend more plastic on its two hooks than on the line.
+    ///   - sliver: a line shorter than this many `lane` that only cuts off a sliver of the area
+    ///     thinner than a fused line (it clips a corner, or just grazes the boundary) is left out: it
+    ///     would lie against the wall along its whole length, and anchoring it would spend far more
+    ///     plastic on its two hooks than on the line. Zero keeps every line.
     static func anchor(_ source: [[Vec2]], contours: [Polygon], lane: Double, maxConnect: Double, hook: Double,
-                       tolerance: Double = 0.05, avoidOwnLine: Bool = true) -> [[Vec2]] {
+                       tolerance: Double = 0.05, avoidLines: Bool = true,
+                       sliver: Double = anchorSliverWidths) -> [[Vec2]] {
         var lines = source
         let n = lines.count
         guard n > 0, !contours.isEmpty else { return lines }
@@ -684,7 +698,7 @@ enum Fill {
             let first = lines[i][0], last = lines[i][lines[i].count - 1]
             if dist2(first, last) < 1e-10 { continue }      // closed loop: nothing to join
             let loc0 = index.locate(first, tolerance: tolerance), loc1 = index.locate(last, tolerance: tolerance)
-            if lane > 0, let a = loc0, let b = loc1, a.contour == b.contour {
+            if lane > 0, sliver > 0, let a = loc0, let b = loc1, a.contour == b.contour {
                 // The shorter way round the contour between the two ends, and how far it strays from the line.
                 let total = index.total(a.contour)
                 var span = (b.t - a.t).truncatingRemainder(dividingBy: total)
@@ -693,8 +707,8 @@ enum Fill {
                 let arcLength = forward ? span : total - span
                 let pts = lines[i]
                 let length = openLength(pts)
-                // Only short lines: a long one that follows the wall is part of the pattern.
-                if length < 4 * lane, arcLength < 2 * length + 4 * lane {
+                // Only very short lines: a longer one that follows the wall is part of the pattern.
+                if length < sliver * lane, arcLength < 2 * length + 4 * lane {
                     let arc = forward ? index.arc(a.contour, from: a.t, to: b.t) : index.arc(a.contour, from: b.t, to: a.t)
                     // Both ways: the wall's corners from the line, and the line's bends from the wall.
                     func strays(_ from: [Vec2], _ to: [Vec2]) -> Bool {
@@ -725,68 +739,34 @@ enum Fill {
             }
         }
 
-        // How far an anchor may run from each end before it lies on the end's own line: forward and
-        // backward along the contour. Infinite where the line leaves the wall steeply enough.
+        // How far an anchor may run from each end before it lies on an infill line: forward and
+        // backward along the contour. Infinite where no line comes near the wall.
         let clip = 1.7 * lane, near = 0.8 * lane
         var freeForward = [Double](repeating: .infinity, count: 2 * n)
         var freeBackward = [Double](repeating: .infinity, count: 2 * n)
-        if lane > 0, avoidOwnLine {
-            var stretch: [Vec2] = []
-            for end in 0..<(2 * n) where endContour[end] >= 0 {
-                // The line from `clip` to `clip + 3·near` away from this end.
-                let pts = lines[end / 2], count = pts.count
-                @inline(__always) func at(_ k: Int) -> Vec2 { end % 2 == 0 ? pts[k] : pts[count - 1 - k] }
-                stretch.removeAll(keepingCapacity: true)
-                var walked = 0.0
-                for k in 1..<count {
-                    let a = at(k - 1), b = at(k)
-                    let len = dist(a, b)
-                    if len < 1e-9 { continue }
-                    let from = Swift.max(clip, walked), to = Swift.min(clip + 3 * near, walked + len)
-                    if to > from {
-                        if stretch.isEmpty { stretch.append(a + (b - a) * ((from - walked) / len)) }
-                        stretch.append(a + (b - a) * ((to - walked) / len))
+        if lane > 0, avoidLines {
+            let touched = touchedStretches(lines: lines, contours: contours, used: perContour.map { !$0.isEmpty },
+                                           clip: clip, near: near)
+            for c in 0..<contours.count where !perContour[c].isEmpty && !touched[c].isEmpty {
+                let ts = touched[c], total = index.total(c)
+                for e in perContour[c] {
+                    let end = Int(e), t = endT[end]
+                    // First touched position at or after t, and last one at or before it (both cyclic).
+                    var lo = 0, hi = ts.count
+                    while lo < hi {
+                        let mid = (lo + hi) / 2
+                        if ts[mid] < t { lo = mid + 1 } else { hi = mid }
                     }
-                    walked += len
-                    if walked >= clip + 3 * near { break }
-                }
-                guard stretch.count >= 2 else { continue }
-                let c = Int(endContour[end]), t = endT[end]
-                // Cheap way out: the stretch is clear of the wall as it runs past this end.
-                let p0 = index.point(c, t - 0.1), p1 = index.point(c, t + 0.1)
-                let along = p1 - p0
-                let alongLength = dist(p0, p1)
-                if alongLength > 1e-6 {
-                    var clear = true
-                    for q in stretch where abs((q.x - p0.x) * along.y - (q.y - p0.y) * along.x) / alongLength < near + 0.15 {
-                        clear = false
-                        break
-                    }
-                    if clear { continue }
-                }
-                func touches(_ q: Vec2) -> Bool {
-                    for k in 1..<stretch.count {
-                        let a = stretch[k - 1], ab = stretch[k] - a
-                        let len2 = dot2(ab, ab)
-                        let f = len2 < 1e-18 ? 0 : Swift.max(0, Swift.min(1, dot2(q - a, ab) / len2))
-                        if dist(q, a + ab * f) < near { return true }
-                    }
-                    return false
-                }
-                let step = near / 4
-                let reach = Swift.min(clip + 4 * near, index.total(c) / 2)
-                var s = 0.0
-                while s <= reach {
-                    if freeForward[end] == .infinity, touches(index.point(c, t + s)) { freeForward[end] = s }
-                    if freeBackward[end] == .infinity, touches(index.point(c, t - s)) { freeBackward[end] = s }
-                    s += step
+                    freeForward[end] = lo < ts.count ? ts[lo] - t : ts[0] + total - t
+                    freeBackward[end] = lo > 0 ? t - ts[lo - 1] : t + total - ts[ts.count - 1]
+                    if lo < ts.count, ts[lo] == t { freeBackward[end] = 0 }
                 }
             }
         }
 
-        // A joint no longer than the two hooks that would take its place is made all the same: it
-        // costs no more plastic and saves a travel move.
-        let blockedLimit = 2 * hook
+        // A very short joint is made all the same: its two lines reach the wall almost side by side,
+        // and leaving it out would put two hooks there and a travel move between them.
+        let blockedLimit = anchorShortJoint * hook
         struct Gap {
             var length: Double
             var a: Int32, b: Int32      // the contour runs forward from end a to end b
@@ -929,6 +909,117 @@ enum Fill {
         return out
     }
 
+    /// Where infill lines run beside the boundary: for every contour, the distances along it (sorted,
+    /// one sample every `near / 2`) at which some line is closer than `near`. An anchor laid there
+    /// would be printed onto that line. The last `clip` of each line does not count, because that is
+    /// where the line comes in to meet the boundary and where every anchor has to turn into it.
+    /// - Parameter used: contours that have line ends on them; the others are skipped.
+    static func touchedStretches(lines: [[Vec2]], contours: [Polygon], used: [Bool],
+                                 clip: Double, near: Double) -> [[Double]] {
+        var out = [[Double]](repeating: [], count: contours.count)
+        // The lines without their ends, as plain segments.
+        var sa: [Vec2] = [], sb: [Vec2] = []
+        var lo = Vec2(.infinity, .infinity), hi = Vec2(-.infinity, -.infinity)
+        for pts in lines where pts.count >= 2 {
+            let closed = dist2(pts[0], pts[pts.count - 1]) < 1e-10
+            let length = openLength(pts)
+            let from = closed ? 0 : clip, to = closed ? length : length - clip
+            if to <= from { continue }
+            var walked = 0.0
+            for k in 1..<pts.count {
+                let a = pts[k - 1], b = pts[k]
+                let len = dist(a, b)
+                if len < 1e-9 { continue }
+                let f0 = Swift.max(from, walked), f1 = Swift.min(to, walked + len)
+                if f1 > f0 {
+                    let p = a + (b - a) * ((f0 - walked) / len), q = a + (b - a) * ((f1 - walked) / len)
+                    sa.append(p)
+                    sb.append(q)
+                    lo = Vec2(Swift.min(lo.x, Swift.min(p.x, q.x)), Swift.min(lo.y, Swift.min(p.y, q.y)))
+                    hi = Vec2(Swift.max(hi.x, Swift.max(p.x, q.x)), Swift.max(hi.y, Swift.max(p.y, q.y)))
+                }
+                walked += len
+                if walked >= to { break }
+            }
+        }
+        guard !sa.isEmpty else { return out }
+        // A uniform grid over the segments: each cell lists the segments that pass through it.
+        let cell = Swift.max(1.0, near * 1.5)
+        let nx = Int((hi.x - lo.x) / cell) + 1, ny = Int((hi.y - lo.y) / cell) + 1
+        guard nx > 0, ny > 0, nx < 100_000, ny < 100_000, nx * ny < 4_000_000 else { return out }
+        @inline(__always) func cellOf(_ p: Vec2) -> Int {
+            let ix = Swift.max(0, Swift.min(nx - 1, Int((p.x - lo.x) / cell)))
+            let iy = Swift.max(0, Swift.min(ny - 1, Int((p.y - lo.y) / cell)))
+            return iy * nx + ix
+        }
+        var pairs: [(cell: Int32, seg: Int32)] = []
+        pairs.reserveCapacity(sa.count * 2)
+        for s in 0..<sa.count {
+            let a = sa[s], b = sb[s]
+            let steps = Swift.max(1, Int((dist(a, b) / (cell * 0.5)).rounded(.up)))
+            var last = -1
+            for k in 0...steps {
+                let c = cellOf(a + (b - a) * (Double(k) / Double(steps)))
+                if c != last {
+                    pairs.append((Int32(c), Int32(s)))
+                    last = c
+                }
+            }
+        }
+        var start = [Int32](repeating: 0, count: nx * ny + 1)
+        for p in pairs { start[Int(p.cell) + 1] += 1 }
+        for c in 0..<(nx * ny) { start[c + 1] += start[c] }
+        var fill = start
+        var segs = [Int32](repeating: 0, count: pairs.count)
+        for p in pairs {
+            segs[Int(fill[Int(p.cell)])] = p.seg
+            fill[Int(p.cell)] += 1
+        }
+        let near2 = near * near
+        func touches(_ p: Vec2) -> Bool {
+            if p.x < lo.x - near || p.x > hi.x + near || p.y < lo.y - near || p.y > hi.y + near { return false }
+            let ix = Int(((p.x - lo.x) / cell).rounded(.down)), iy = Int(((p.y - lo.y) / cell).rounded(.down))
+            for dy in -1...1 {
+                let y = iy + dy
+                if y < 0 || y >= ny { continue }
+                for dx in -1...1 {
+                    let x = ix + dx
+                    if x < 0 || x >= nx { continue }
+                    let c = y * nx + x
+                    var k = Int(start[c])
+                    let end = Int(start[c + 1])
+                    while k < end {
+                        let a = sa[Int(segs[k])], ab = sb[Int(segs[k])] - a
+                        let len2 = dot2(ab, ab)
+                        let f = len2 < 1e-18 ? 0 : Swift.max(0, Swift.min(1, dot2(p - a, ab) / len2))
+                        if dist2(p, a + ab * f) < near2 { return true }
+                        k += 1
+                    }
+                }
+            }
+            return false
+        }
+        let step = near / 2
+        for c in 0..<contours.count where used[c] {
+            let poly = contours[c], count = poly.count
+            var base = 0.0
+            var ts: [Double] = []
+            for e in 0..<count {
+                let a = poly[e], b = poly[(e + 1) % count]
+                let len = dist(a, b)
+                if len < 1e-12 { continue }
+                let m = Swift.max(1, Int((len / step).rounded(.up)))
+                for k in 0..<m {
+                    let f = Double(k) / Double(m)
+                    if touches(a + (b - a) * f) { ts.append(base + len * f) }
+                }
+                base += len
+            }
+            out[c] = ts
+        }
+        return out
+    }
+
     /// Allows a zig-zag connection only when it stays inside the region and hugs its boundary, so
     /// connections follow the walls instead of cutting across open infill.
     static func boundaryConnector(_ edges: EdgeSet) -> (Vec2, Vec2) -> Bool {
@@ -943,10 +1034,10 @@ enum Fill {
         }
     }
 
-    private static func clipAll(_ polylines: [[Vec2]], _ edges: EdgeSet) -> [[Vec2]] {
+    private static func clipAll(_ polylines: [[Vec2]], _ edges: EdgeSet, minLength: Double = 0.6) -> [[Vec2]] {
         var out: [[Vec2]] = []
         for p in polylines {
-            for piece in edges.clip(polyline: p) where openLength(piece) > 0.6 {
+            for piece in edges.clip(polyline: p) where openLength(piece) > minLength {
                 out.append(piece)
             }
         }

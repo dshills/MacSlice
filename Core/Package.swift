@@ -16,14 +16,15 @@ let package = Package(
     ],
     targets: [
         .target(name: "SliceKit"),
-        .target(name: "SliceIO", dependencies: ["SliceKit"]),
         .target(name: "SliceProfiles", dependencies: ["SliceKit"]),
+        // Project files store profiles as references to the built-in presets.
+        .target(name: "SliceIO", dependencies: ["SliceKit", "SliceProfiles"]),
         .target(name: "SliceEngine", dependencies: ["SliceKit"]),
         .target(name: "SliceRender", dependencies: ["SliceKit"]),
         .target(name: "SliceNet", dependencies: ["SliceKit"]),
         .target(name: "SliceMCP", dependencies: ["SliceKit", "SliceIO", "SliceProfiles", "SliceEngine"]),
         .executableTarget(name: "macslice", dependencies: ["SliceKit", "SliceIO", "SliceProfiles", "SliceEngine", "SliceMCP"]),
-        .testTarget(name: "SliceIOTests", dependencies: ["SliceIO"]),
+        .testTarget(name: "SliceIOTests", dependencies: ["SliceIO", "SliceProfiles"], resources: [.copy("Fixtures")]),
         .testTarget(name: "SliceProfilesTests", dependencies: ["SliceProfiles"]),
         .testTarget(name: "SliceEngineTests", dependencies: ["SliceEngine", "SliceIO", "SliceProfiles"]),
         .testTarget(name: "SliceMCPTests", dependencies: ["SliceMCP"]),

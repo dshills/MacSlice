@@ -1,13 +1,19 @@
 import Foundation
 import simd
 import SliceKit
+import SliceProfiles
 
 /// MacSlice project files.
 ///
 /// A project is an ordinary 3MF package — any slicer can open it and gets the printed models in
 /// place — plus one extra part, `Metadata/macslice_project.json`, with everything MacSlice needs to
-/// restore the plate: the full print settings and, per object, its identity, placement, role,
+/// restore the plate: the print settings and, per object, its identity, placement, role,
 /// filament slot, overrides and paint.
+///
+/// Settings are stored twice (see `SettingsArchive`). `profiles` names the built-in preset each
+/// profile is based on and lists only what differs from it, so a project follows later corrections
+/// to a preset and keeps what its author changed. `settings` is the complete set of values; versions
+/// that wrote format 1 read only that, and this version uses it for a preset it does not know.
 ///
 /// Meshes are stored once, in the 3MF model part, in each object's local coordinates. Vertices are
 /// written as the shortest decimal that parses back to the same `Float`, so geometry round-trips
@@ -19,10 +25,11 @@ public enum ProjectFile {
     /// Path of the MacSlice part inside the package.
     static let metadataPath = "Metadata/macslice_project.json"
     static let formatName = "macslice-project"
-    static let formatVersion = 1
+    /// 2: `profiles` added (format 1 had only the complete `settings`).
+    static let formatVersion = 2
 
     /// A 3MF holding the models plus everything MacSlice needs to restore the project.
-    public static func data(for project: ProjectModel) throws -> Data {
+    public static func data(for project: ProjectModel, presets: PresetCatalog = ProfileLibrary.catalog) throws -> Data {
         let layout = ThreeMFWriter.Layout(project: project, printedOnly: false)
         var records: [ObjectRecord] = []
         records.reserveCapacity(project.objects.count)
@@ -31,6 +38,7 @@ public enum ProjectFile {
             records.append(ObjectRecord(object, resource: resource))
         }
         let manifest = Manifest(format: formatName, version: formatVersion, generator: "MacSlice",
+                                profiles: SettingsArchive.references(for: project.settings, presets: presets),
                                 settings: project.settings, objects: records)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -39,8 +47,11 @@ public enum ProjectFile {
     }
 
     /// Reads a project written by `data(for:)`. A plain 3MF from another tool loads as models only.
-    /// Settings missing from the file (older versions) come from `defaults`.
-    public static func load(_ data: Data, defaults: PrintSettings) throws -> ProjectModel {
+    /// A profile based on a built-in preset is rebuilt from that preset as it is now plus the changes
+    /// the file records; a file from a version that stored every value is compared with the preset
+    /// instead. What the file cannot supply comes from `defaults`.
+    public static func load(_ data: Data, defaults: PrintSettings,
+                            presets: PresetCatalog = ProfileLibrary.catalog) throws -> ProjectModel {
         let zip = try ZipArchive(data: data)
         guard let entry = zip.entry(named: metadataPath) else {
             // Not a MacSlice project: bring the models in the way Import does.
@@ -56,12 +67,9 @@ public enum ProjectFile {
             throw MeshIOError.parse("the project description inside the file is damaged")
         }
 
-        var settings = defaults
-        if let saved = root["settings"], JSONSerialization.isValidJSONObject(saved),
-           let settingsData = try? JSONSerialization.data(withJSONObject: saved),
-           let decoded = PrintSettings.decodeLenient(settingsData, defaults: defaults) {
-            settings = decoded
-        }
+        let manifest = JSONValue(data: json)?.object
+        let settings = SettingsArchive.restore(references: manifest?["profiles"], snapshot: manifest?["settings"],
+                                               defaults: defaults, presets: presets) ?? defaults
 
         let rawObjects = root["objects"] as? [Any] ?? []
         guard !rawObjects.isEmpty else { return ProjectModel(objects: [], settings: settings) }
@@ -113,6 +121,7 @@ public enum ProjectFile {
         let format: String
         let version: Int
         let generator: String
+        let profiles: JSONValue
         let settings: PrintSettings
         let objects: [ObjectRecord]
     }

@@ -76,6 +76,9 @@ public struct PrinterProfile: Codable, Identifiable, Hashable, Sendable {
     /// Extruder limits (mm/s, mm/s²): Marlin's `M203 E` and `M201 E`. Used for the time estimate.
     public var maxExtruderSpeed: Double = 120
     public var maxExtruderAcceleration: Double = 5000
+    /// Klipper's `square_corner_velocity` (mm/s): the speed a 90° corner is taken at. Klipper machines
+    /// corner by this, not by jerk. Used for the time estimate.
+    public var squareCornerVelocity: Double = 5
     public var retractLength: Double = 0.8
     public var retractSpeed: Double = 40
     public var deretractSpeed: Double = 40

@@ -33,7 +33,7 @@ open build/Build/Products/Release/MacSlice.app
 
 Launch arguments: `--demo` loads a sample cube, `--autoslice` slices on launch.
 
-Run the tests (272 across six suites):
+Run the tests (323 across six suites):
 
 ```bash
 cd Core && swift test
@@ -69,7 +69,7 @@ There is one window and no wizard. Drop an STL, OBJ or 3MF onto the viewport (or
 | Modes | Spiral vase |
 | Motion | Retraction, z-hop, retract only when crossing walls, nearest-neighbour path ordering, per-feature speeds and accelerations, volumetric flow limit, minimum layer time and fan control |
 | Output | Marlin, Klipper and RepRapFirmware G-code, optional arc fitting (G2/G3), pressure advance, filament estimate, time estimate from a firmware-style motion planner (Marlin jerk or Klipper corner velocity, start and end G-code included), PrusaSlicer/Cura-style header comments |
-| Profiles | 28 printers, 14 filaments, 14 process presets. The Original Prusa MK3S/MK3S+ profile, Prusament PLA/PETG and the three `@MK3S` process presets use the values from Prusa's own PrusaSlicer bundle |
+| Profiles | 28 printers, 14 filaments, 14 process presets. The Original Prusa MK3S/MK3S+ profile, Prusament PLA/PETG and the three `@MK3S` process presets use the values from Prusa's own PrusaSlicer bundle. Projects and the app's saved settings store each profile as its preset plus the values you changed, so later corrections to a preset reach saved work. |
 
 Speed on an M4 Pro (release build): a 20 mm cube slices in about 10 ms; a 1-million-triangle, 50 MB STL loads, slices and writes 13.7 MB of G-code in about 0.6 s.
 
@@ -133,19 +133,25 @@ Not implemented:
 
 Known inaccuracies:
 
-- Filament use on the MK3S is about 1 % under PrusaSlicer's for a 20 mm cube and a gear. Sparse infill alone is within 3 % for every pattern on six test boxes; on the gear, gyroid is about 3 % lighter.
-- The first solid layer over infill is not bridged when infill is 0 %, and honeycomb cells are centred on the model where PrusaSlicer's are offset.
-- Sparse patterns other than plain lines make a few more travel moves than before they were aligned to the model (about 12 % more across the test set), mostly in concentric and triangles.
-- The time estimate counts motion and dwells in the start and end G-code, but not heating, homing or bed levelling. Arcs are timed as their chords.
+- Filament use on the MK3S is within 0.5 % of PrusaSlicer's for a 20 mm cube and a gear, and sparse infill alone is within 3 % for every pattern on the cube, the gear and five test boxes. Parts made of thin pillars or shallow slopes come out lighter (the overhang test 13 %, a torus 11 %): PrusaSlicer fills small infill areas solid and MacSlice fills them sparse.
+- Honeycomb cells are centred on the model where PrusaSlicer's are offset.
+- The time estimate counts motion and dwells in the start and end G-code, but not heating, homing or bed levelling. Arcs are timed as the segments stock firmware cuts them into (Marlin 2, Prusa MK3 and Klipper rules); arcs outside the XY plane are timed as chords.
 - With cooling slowdown active, layers are slowed proportionally until they meet the minimum layer time; PrusaSlicer caps the fastest moves instead, so the two give different times for small parts.
-- The Klipper estimate follows Klipper's look-ahead as published and agrees with an independent reference of it, but has not been compared with a real printer; the corner velocity and Z and extruder limits in a printer's own `printer.cfg` are what count there.
+- The Klipper estimate follows Klipper's look-ahead as published and agrees with an independent reference of it, but has not been compared with a real printer; the corner velocity (`printer.squareCornerVelocity`) and the Z and extruder limits in a printer's own `printer.cfg` are what count there.
 
 Things to check before a real print:
 
 - Nothing here has been printed on real hardware, and network printing has only been run against mock servers built from the public API documentation.
-- Start and end G-code for printers other than the Prusa MK3S is generic, and bed sizes and speeds were written from memory. Jerk and the Z and extruder limits come from vendor profiles (PrusaSlicer's bundle for Prusa and the Sovol SV06, OrcaSlicer's for the rest); the three Vorons use OrcaSlicer's generic Klipper values and the generic delta has no source.
-- A saved project, and the settings the app restores at launch, keep the printer values they were saved with. Choose the printer preset again to pick up corrected values. Bambu Lab machines in particular expect their own start sequence.
-- Arc fitting needs firmware support: `ARC_SUPPORT` in Marlin, `[gcode_arcs]` in Klipper.
+- Bed size, retraction and motion limits for every printer come from published profiles: PrusaSlicer's bundle for Prusa and the Sovol SV06, Voron's own `printer.cfg` files for the Vorons, stock Marlin for the generic Marlin and delta profiles, and OrcaSlicer's profiles for the rest. Where a preset's speed or acceleration cap is lower than the vendor's, that is deliberate.
+- Start and end G-code for printers other than the Prusa range is MacSlice's own plain sequence, not the vendor's:
+  - Bambu Lab machines expect their own start routine, which is not reproduced.
+  - Creality K1 / K1 Max, Sovol SV08 and Qidi X-Plus 4 normally start through the vendor's `START_PRINT` / `PRINT_START` macros (Qidi's also sets the chamber); MacSlice sends plain commands.
+  - Anycubic Kobra 3 and Elegoo Centauri Carbon use vendor-specific commands; whether their firmware accepts `BED_MESH_CALIBRATE` has not been checked.
+  - Ender-3 V3 SE and KE, Kobra 2, Neptune 4 Pro and SV06: MacSlice probes the bed on every print where the vendor profile does not, or probes differently.
+  - A stock Voron 2.4 or Trident config has no `[bed_mesh]`; Klipper answers the mesh line with "Unknown command" and carries on.
+- Parts are not kept out of the corner areas some printers cannot print in (Bambu P1S / X1C, Centauri Carbon, Qidi X-Plus 4); only the purge line avoids them.
+- Arc fitting needs firmware support: `ARC_SUPPORT` in Marlin, `[gcode_arcs]` in Klipper. Stock Voron configs do not enable it.
+- A project or settings saved by an earlier build is brought up to the current presets when opened: a value that matches what an earlier build shipped for that preset follows the preset, anything else is kept as your change.
 - Automatic filament changes purge 140 mm³ each (`process.purgeVolume`), which makes the wipe tower the largest part of a small multi-material print; the slicer warns when it is more than half the filament. Manual `M600` swaps only prime 15 mm³ (`process.manualPurgeVolume`) but are estimated at 90 s each (`printer.manualFilamentChangeTime`).
 - In a multi-material print the bed stays at the temperature of the filament that prints most of the first layer, with a warning when the filaments differ by more than 10 °C.
 - A spiral vase has no seam; seam paint only places the single mark where the spiral starts.

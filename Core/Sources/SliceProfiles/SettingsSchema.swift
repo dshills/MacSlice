@@ -424,13 +424,16 @@ private func buildEntries() -> [Entry] {
              "Highest acceleration the machine handles reliably. Process accelerations above this are clamped.")
     b.number("jerk", \.printer.jerk, "Jerk", unit: "mm/s", 1...50, step: 0.5, advanced: true,
              "Largest instant speed change at a corner. Only used for the print-time estimate.")
-    b.number("maxZSpeed", \.printer.maxZSpeed, "Max Z speed", unit: "mm/s", 1...200, step: 1, advanced: true,
+    b.number("maxZSpeed", \.printer.maxZSpeed, "Max Z speed", unit: "mm/s", 1...1000, step: 1, advanced: true,
              "Fastest the Z axis moves. Affects the time estimate for z-hops and layer changes.")
     b.number("maxZAcceleration", \.printer.maxZAcceleration, "Max Z acceleration", unit: "mm/s²", 20...20000, step: 10,
              advanced: true, "Z-axis acceleration. Affects the time estimate for z-hops and layer changes.")
     b.number("maxRetractAcceleration", \.printer.maxRetractAcceleration, "Retraction acceleration", unit: "mm/s²",
              100...50000, step: 50, advanced: true,
              "Extruder acceleration during retraction. Only used for the print-time estimate.")
+    b.number("squareCornerVelocity", \.printer.squareCornerVelocity, "Square corner velocity", unit: "mm/s",
+             0.1...50, step: 0.5, advanced: true,
+             "Klipper's square_corner_velocity from printer.cfg: the speed a 90° corner is taken at. Klipper printers only; used for the print-time estimate.")
     b.number("zJerk", \.printer.zJerk, "Z jerk", unit: "mm/s", 0.1...50, step: 0.1, advanced: true,
              "Largest instant speed change of the Z axis (Marlin M205 Z). Only used for the print-time estimate.")
     b.number("eJerk", \.printer.eJerk, "Extruder jerk", unit: "mm/s", 0.1...50, step: 0.5, advanced: true,

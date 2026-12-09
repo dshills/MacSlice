@@ -182,6 +182,70 @@ final class SolidFillTests: XCTestCase {
         }
     }
 
+    /// With no infill at all the first solid layer hangs over the hollow from wall to wall. It is
+    /// bridge infill as well, laid the short way across, on a ledge line in the layer below.
+    func testFirstSolidLayerOverAHollowIsBridged() throws {
+        let m = model(GapFillTests.box(0, 0, 30, 20, z1: 6), name: "hollow") { s in
+            s.process.infillDensity = 0
+        }
+        let s = m.settings
+        let r = try SliceEngine.slice(objects: m.objects, settings: s)
+        XCTAssertEqual(r.layers.count, 30)
+        let first = r.layers.count - s.process.topLayers
+        for layer in r.layers {
+            XCTAssertEqual(tally(layer, .sparseInfill).length, 0, accuracy: 1e-9, "layer \(layer.index): infill at 0 %")
+            let bridge = tally(layer, .bridge)
+            if layer.index == first {
+                XCTAssertGreaterThan(bridge.length, 100, "layer \(layer.index) is the first solid layer over the hollow")
+            } else {
+                XCTAssertEqual(bridge.length, 0, accuracy: 1e-9, "layer \(layer.index) has nothing to bridge")
+            }
+        }
+        let bridge = tally(r.layers[first], .bridge)
+        XCTAssertEqual(tally(r.layers[first], .solidInfill).length, 0, accuracy: 1e-9, "the whole layer hangs over the hollow")
+        XCTAssertGreaterThan(tally(r.layers[first + 1], .solidInfill).length, 100)
+        XCTAssertEqual(tally(r.layers[first - 2], .solidInfill).length, 0, accuracy: 1e-9, "the hollow stays empty")
+
+        // Bridge threads, bridge speed, bridge fan.
+        let nozzle = s.printer.nozzleDiameter
+        let filamentArea = Double.pi * s.filament.diameter * s.filament.diameter / 4
+        let thread = Double.pi * nozzle * nozzle / 4
+        XCTAssertEqual(bridge.e / bridge.length, thread / filamentArea, accuracy: thread / filamentArea * 0.01, "bridge flow per mm")
+        XCTAssertLessThanOrEqual(bridge.maxSpeed, s.process.bridgeSpeed + 1e-3)
+        XCTAssertGreaterThanOrEqual(bridge.minFan, Int(Swift.max(s.filament.fanSpeed, s.filament.bridgeFanSpeed)) - 1)
+
+        // The threads run the short way (along Y) and reach from wall to wall.
+        XCTAssertEqual(bridge.direction, .pi / 2, accuracy: 0.1, "the bridge runs the long way across the hollow")
+        var wallLo = SIMD2<Double>(.infinity, .infinity), wallHi = -wallLo
+        var lo = wallLo, hi = wallHi
+        var prev = SIMD2<Double>(Double(r.layers[first].start.x), Double(r.layers[first].start.y))
+        for mv in r.layers[first].moves {
+            let p = SIMD2<Double>(Double(mv.x), Double(mv.y))
+            if mv.feature == .innerWall, mv.e > 0 {
+                wallLo = simd_min(wallLo, p)
+                wallHi = simd_max(wallHi, p)
+            }
+            if mv.feature == .bridge, mv.e > 0 {
+                lo = simd_min(lo, simd_min(p, prev))
+                hi = simd_max(hi, simd_max(p, prev))
+            }
+            prev = p
+        }
+        // Centre line of the innermost wall to the ends of the threads: under one line width.
+        XCTAssertLessThan(lo.y - wallLo.y, 0.45)
+        XCTAssertLessThan(wallHi.y - hi.y, 0.45)
+        XCTAssertLessThan(lo.x - wallLo.x, 0.9)
+        XCTAssertLessThan(wallHi.x - hi.x, 0.9)
+        XCTAssertGreaterThan(lo.y, wallLo.y, "bridge threads on top of the wall")
+
+        // The layer below carries the solid line along the wall that the thread ends rest on.
+        let ledge = tally(r.layers[first - 1], .solidInfill)
+        let w = 0.45, spacing = w - 0.2 * (1 - .pi / 4)
+        let inset = w / 2 + spacing + w / 2 - s.process.infillOverlap / 100 * w
+        let ring = 2 * (30 - 2 * inset - spacing) + 2 * (20 - 2 * inset - spacing)
+        XCTAssertEqual(ledge.length, ring, accuracy: ring * 0.02, "ledge under the bridge ends")
+    }
+
     /// Only the solid fill that lies over sparse infill becomes bridge infill, with a few lines' hold on
     /// the solid beside it. What rests on solid stays solid fill, and so does a visible top surface.
     func testBridgeInfillCoversOnlyTheSparseArea() {

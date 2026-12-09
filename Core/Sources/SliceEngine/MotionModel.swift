@@ -44,7 +44,7 @@ struct MotionLimits {
         maxAccel = SIMD4(a, a, Float(Swift.max(1, pr.maxZAcceleration)), Float(Swift.max(1, pr.maxExtruderAcceleration)))
         jerk = SIMD4(j, j, Float(Swift.max(0.01, pr.zJerk)), Float(Swift.max(0.01, pr.eJerk)))
         retractAccel = Float(Swift.max(1, pr.maxRetractAcceleration))
-        squareCornerVelocity = pr.flavor == .klipper ? Self.klipperSquareCornerVelocity : nil
+        squareCornerVelocity = pr.flavor == .klipper ? Float(Swift.max(0.1, pr.squareCornerVelocity)) : nil
     }
 }
 
@@ -329,11 +329,144 @@ enum MotionPlanner {
     }
 }
 
+/// How a firmware cuts a `G2` / `G3` arc into the straight moves its planner then runs. Each rule
+/// follows the firmware's source with its stock settings:
+///
+/// - Marlin 2 (`plan_arc` in Marlin/src/gcode/motion/G2_G3.cpp, bugfix-2.1.x; settings from
+///   Configuration_adv.h: `MIN_ARC_SEGMENT_MM 0.1`, `MAX_ARC_SEGMENT_MM 1.0`, `MIN_CIRCLE_SEGMENTS 72`,
+///   `ARC_SEGMENTS_PER_SEC` off): segments of at most 1 mm of arc, at least 72 to a full circle, never
+///   shorter than 0.1 mm. The Z travel of a helical arc does not enter the count.
+/// - Prusa firmware for the MK3 family (`mc_arc` in Firmware/motion_control.cpp, settings from
+///   variants/MK3S.h: 1.0 mm per segment, at least 20 segments to a full circle, never shorter than
+///   0.5 mm, segments per second off): the path length over that segment length, rounded up.
+/// - Klipper (`planArc` in klippy/extras/gcode_arcs.py, `[gcode_arcs] resolution: 1.0`): the path
+///   length over the resolution, rounded down, at least one.
+///
+/// All three spread the extruder and Z travel evenly over the segments and end exactly on the target.
+enum ArcSegmentation: Equatable {
+    case marlin(minSegment: Double, maxSegment: Double, minCircleSegments: Double)
+    case prusaMK3(segment: Double, minSegment: Double, minCircleSegments: Double)
+    case klipper(resolution: Double)
+
+    static let marlinStock = ArcSegmentation.marlin(minSegment: 0.1, maxSegment: 1, minCircleSegments: 72)
+    static let prusaMK3Stock = ArcSegmentation.prusaMK3(segment: 1, minSegment: 0.5, minCircleSegments: 20)
+    static let klipperStock = ArcSegmentation.klipper(resolution: 1)
+
+    /// The rule of the firmware a printer profile is for. RepRapFirmware segments arcs by a rule of its
+    /// own, which is not modelled; Marlin's stands in for it.
+    static func of(_ pr: PrinterProfile) -> ArcSegmentation {
+        if pr.flavor == .klipper { return .klipperStock }
+        // The 8-bit Prusa firmware. The MK4, MINI, XL and CORE One run a Marlin 2 derivative.
+        if pr.id.hasPrefix("prusa-mk3") || pr.name.contains("MK3") { return .prusaMK3Stock }
+        return .marlinStock
+    }
+
+    /// Segments for an arc of the given radius and sweep (radians, either sign) that also travels
+    /// `linear` mm along the axis it turns about.
+    func count(radius: Double, sweep: Double, linear: Double) -> Int {
+        let turn = abs(sweep)
+        let flat = radius * turn
+        let n: Double
+        switch self {
+        case .marlin(let minSegment, let maxSegment, let minCircle):
+            // (A hair's tolerance, so that an exact quarter turn is 18 segments however its angle rounds.)
+            let least = turn >= 2 * Double.pi - 1e-9 ? minCircle : (minCircle * turn / (2 * Double.pi) - 1e-9).rounded(.up)
+            let nominal = Swift.max((flat / maxSegment).rounded(.down), Swift.max(1, least))
+            let nominalMM = flat / nominal
+            if nominalMM > maxSegment {
+                n = (flat / maxSegment).rounded(.up)
+            } else if nominalMM < minSegment {
+                n = Swift.max(1, (flat / minSegment).rounded(.down))
+            } else {
+                n = nominal
+            }
+        case .prusaMK3(let segment, let minSegment, let minCircle):
+            var mm = segment
+            if minCircle > 0 { mm = radius * 2 * Double.pi / minCircle }
+            if mm < minSegment { mm = minSegment } else if mm > segment { mm = segment }
+            n = ((flat * flat + linear * linear).squareRoot() / mm).rounded(.up)
+        case .klipper(let resolution):
+            let length = linear != 0 ? (flat * flat + linear * linear).squareRoot() : flat
+            n = (length / resolution).rounded(.down)
+        }
+        return Int(Swift.max(1, Swift.min(100_000, n)))
+    }
+}
+
+/// Geometry of one `G2` / `G3` move in the XY plane.
+struct ArcPath {
+    var start: SIMD2<Double>
+    var end: SIMD2<Double>
+    var centre: SIMD2<Double>
+    var radius: Double
+    /// Radians turned about the centre: positive counter-clockwise (`G3`), negative clockwise (`G2`).
+    var sweep: Double
+
+    /// Length of the arc in the plane, mm.
+    var length: Double { radius * abs(sweep) }
+
+    /// An arc from `start` to `end` about `start + offset` (the `I`, `J` words). Start and end at the
+    /// same point make a full circle; nil when there is nothing to turn about or nothing to travel.
+    init?(from start: SIMD2<Double>, to end: SIMD2<Double>, offset: SIMD2<Double>, clockwise: Bool) {
+        let r = simd_length(offset)
+        guard r > 1e-9 else { return nil }
+        let centre = start + offset
+        let rv = start - centre, rt = end - centre
+        var angle: Double
+        if simd_length(end - start) < 1e-6 {
+            angle = clockwise ? -2 * Double.pi : 2 * Double.pi
+        } else {
+            angle = atan2(rv.x * rt.y - rv.y * rt.x, rv.x * rt.x + rv.y * rt.y)
+            if angle == 0 { return nil }
+            if clockwise, angle > 0 { angle -= 2 * Double.pi }
+            if !clockwise, angle < 0 { angle += 2 * Double.pi }
+        }
+        self.start = start
+        self.end = end
+        self.centre = centre
+        radius = r
+        sweep = angle
+    }
+
+    /// The `R` form, as Marlin reads it: the centre lies on the perpendicular bisector of the chord,
+    /// on the side that makes the arc at most a half turn; a negative radius picks the long way round.
+    /// A radius shorter than half the chord is stretched to a half circle. (Klipper rejects `R`.)
+    init?(from start: SIMD2<Double>, to end: SIMD2<Double>, radius r: Double, clockwise: Bool) {
+        let half = (end - start) * 0.5
+        let len = simd_length(half)
+        guard len > 1e-9, r != 0 else { return nil }
+        let side: Double = clockwise != (r < 0) ? -1 : 1
+        let h2 = (r - len) * (r + len)
+        let h = h2 > 0 ? h2.squareRoot() : 0
+        let offset = half + SIMD2(-half.y, half.x) / len * side * h
+        self.init(from: start, to: end, offset: offset, clockwise: clockwise)
+    }
+
+    /// End points of the straight moves the firmware runs in place of the arc; the last is `end`.
+    func points(_ rule: ArcSegmentation, linear: Double = 0) -> [SIMD2<Double>] {
+        let n = rule.count(radius: radius, sweep: sweep, linear: linear)
+        var out: [SIMD2<Double>] = []
+        out.reserveCapacity(n)
+        let rv = start - centre
+        if n > 1 {
+            for i in 1..<n {
+                let t = sweep * Double(i) / Double(n)
+                let c = cos(t), s = sin(t)
+                out.append(centre + SIMD2(rv.x * c - rv.y * s, rv.x * s + rv.y * c))
+            }
+        }
+        out.append(end)
+        return out
+    }
+}
+
 /// Times G-code text with the motion planner, the way firmware would run it: the hand-written start
 /// and end sequences of a printer profile, or a whole file from another slicer.
 ///
-/// Counted: `G0`/`G1` moves (and `G2`/`G3` as their chord) and `G4` dwells. Tracked without taking
-/// time: `G90`/`G91`, `M82`/`M83`, `G92`, `M220`, the acceleration and limit commands (`M201`, `M203`,
+/// Counted: `G0`/`G1` moves, `G2`/`G3` arcs in the XY plane (cut into the segments the firmware makes
+/// of them, see `ArcSegmentation`; an arc in another plane counts as its chord) and `G4` dwells.
+/// Tracked without taking time: `G90`/`G91`, `M82`/`M83`, `G92`, `G17`–`G19`, `M220`, the
+/// acceleration and limit commands (`M201`, `M203`,
 /// `M204`, `M205`, `SET_VELOCITY_LIMIT`). Not counted: heating, homing (`G28`, which leaves the homed
 /// axes at 0), bed levelling and anything a macro does; the machine is taken to stand still across them.
 struct GCodeMotion {
@@ -350,10 +483,18 @@ struct GCodeMotion {
     var relativeXYZ = false
     /// Set by `M82` / `M83`; until then the extruder follows `G90` / `G91`.
     var relativeE: Bool? = nil
+    /// How the firmware segments arcs. Follows the planner model unless set: Klipper's rule when the
+    /// limits carry a square corner velocity, Marlin's otherwise.
+    var arcs: ArcSegmentation
     /// Seconds so far, dwells included. Complete once `finish()` has run.
     private(set) var seconds = 0.0
     private(set) var dwellSeconds = 0.0
     private(set) var moveCount = 0
+    /// `G2` / `G3` moves read so far, and their length measured along the arcs (mm).
+    private(set) var arcCount = 0
+    private(set) var arcLength = 0.0
+    /// Cleared by `G18` / `G19`: arcs then lie in another plane and are timed as their chord.
+    private var arcPlaneXY = true
     private var eAbs: Float = 0
     private var pending: [MotionBlock] = []
 
@@ -363,6 +504,7 @@ struct GCodeMotion {
         self.limits = limits
         printAccel = accel
         travelAccel = accel
+        arcs = limits.squareCornerVelocity != nil ? .klipperStock : .marlinStock
     }
 
     /// Seconds the given G-code takes from a standing start to a standing stop.
@@ -469,6 +611,8 @@ struct GCodeMotion {
         case 0, 1, 2, 3:
             var target = position
             var de: Float = 0
+            var offset = SIMD2<Double>(0, 0)
+            var radius: Double? = nil
             let relE = relativeE ?? relativeXYZ
             for (c, value) in words {
                 guard let v = value else { continue }
@@ -480,11 +624,36 @@ struct GCodeMotion {
                     de = relE ? v : v - eAbs
                     eAbs = relE ? eAbs + v : v
                 case 70: if v > 0 { feed = v / 60 }
+                case 73: offset.x = Double(v)
+                case 74: offset.y = Double(v)
+                case 82: radius = Double(v)
                 default: break
                 }
             }
             let d = target - position
             let moving = simd_length(d) > 1e-6
+            if code >= 2, arcPlaneXY {
+                let a = SIMD2(Double(position.x), Double(position.y)), b = SIMD2(Double(target.x), Double(target.y))
+                let arc = radius.map { ArcPath(from: a, to: b, radius: $0, clockwise: code == 2) }
+                    ?? ArcPath(from: a, to: b, offset: offset, clockwise: code == 2)
+                // No centre, or nothing to turn through: firmware reports an error or ignores the line.
+                guard let arc else { return }
+                // The firmware runs the arc as short straight moves that share the feed and the Z travel evenly.
+                let points = arc.points(arcs, linear: Double(d.z))
+                let accel = de <= 0 ? Swift.min(travelAccel, maxTravelAccel) : Swift.min(printAccel, maxPrintAccel)
+                let share = 1 / Float(points.count)
+                var from = a
+                for p in points {
+                    pending.append(MotionBlock(delta: SIMD4(Float(p.x - from.x), Float(p.y - from.y), d.z * share, de * share),
+                                               feed: feed * feedFactor, accel: accel))
+                    from = p
+                }
+                moveCount += 1
+                arcCount += 1
+                arcLength += arc.length
+                position = target
+                return
+            }
             guard moving || abs(de) > 1e-6 else { return }
             // As PrusaSlicer classes them: a move with XYZ travel and no forward extrusion is a travel.
             let travel = moving && de <= 0
@@ -537,6 +706,8 @@ struct GCodeMotion {
                 position = .zero
                 eAbs = 0
             }
+        case 17: arcPlaneXY = true
+        case 18, 19: arcPlaneXY = false
         case 10, 11, 20, 21:
             break
         default:

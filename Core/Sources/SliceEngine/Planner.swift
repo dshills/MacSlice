@@ -11,6 +11,8 @@ struct ToolPlanner {
     private var z = 2.0
     private var hasExtruded = false
     private var seamHints: [Vec2] = []
+    /// Where the first island of the layer being planned started printing.
+    private var layerFirst: Vec2?
     /// Painted seam points on the current layer (see `LayerPlan.seamEnforce` / `seamBlock`).
     private var seamEnforce: [Vec2] = []
     private var seamBlock: [Vec2] = []
@@ -81,6 +83,7 @@ struct ToolPlanner {
             // A layer without a filament change still gets its tower layer, printed by the loaded slot.
             if layerChanges == 0 { printTowerShell(&moves, ctx, edges) }
             // Islands, one filament slot at a time (the loaded one first), nearest first within a slot.
+            layerFirst = nil
             for t in toolOrder(lp) {
                 var remaining = lp.islands.indices.filter { lp.islands[$0].tool == t }
                 if remaining.isEmpty { continue }
@@ -108,8 +111,11 @@ struct ToolPlanner {
                             first = false
                         }
                     }
-                    for group in island.groups {
-                        printGroup(group, &moves, ctx, edges, sameIsland: !first)
+                    for (g, group) in island.groups.enumerated() {
+                        // A layer of one island ends with this group, and the next layer will most
+                        // likely start where this one did: at the seam.
+                        let last = lp.islands.count == 1 && g == island.groups.count - 1
+                        printGroup(group, &moves, ctx, edges, sameIsland: !first, exit: last ? layerFirst : nil)
                         first = false
                     }
                 }
@@ -119,7 +125,8 @@ struct ToolPlanner {
         guard !moves.isEmpty else { return nil }
 
         // Timing and cooling.
-        var t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index)
+        var arcFit = ArcFitCache()
+        var t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index, arcs: &arcFit)
         // Each slot's filament has its own cooling needs: the layer honours the longest minimum time
         // of the filaments on it, and every move its own filament's speed floor. Filament changes
         // take time too, during which the part cools.
@@ -144,7 +151,7 @@ struct ToolPlanner {
                     moves[k].feedrate = slowed
                 }
                 guard changed else { break }
-                t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index)
+                t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index, arcs: &arcFit)
             }
         }
         if cooling.changes > 0 {
@@ -443,7 +450,9 @@ struct ToolPlanner {
 
     // MARK: Groups
 
-    private mutating func printGroup(_ group: PathGroup, _ moves: inout [ToolMove], _ ctx: LayerCtx, _ edges: EdgeSet, sameIsland: Bool) {
+    /// - Parameter exit: where the nozzle is expected to go once the group is printed, if known.
+    private mutating func printGroup(_ group: PathGroup, _ moves: inout [ToolMove], _ ctx: LayerCtx, _ edges: EdgeSet,
+                                     sameIsland: Bool, exit: Vec2? = nil) {
         if group.ordered {
             for path in group.paths {
                 if path.closed {
@@ -454,15 +463,196 @@ struct ToolPlanner {
             }
             return
         }
+        if let order = infillOrder(group.paths, ctx, edges, exit: exit) {
+            for step in order {
+                let path = group.paths[step.path]
+                printOpen(step.reversed ? path.pts.reversed() : path.pts, path, &moves, ctx, edges, sameIsland: sameIsland)
+            }
+            return
+        }
         var index = NearestIndex(points: Self.indexPoints(group.paths), pathCount: group.paths.count)
         while let (k, tag) = index.popNearest(to: pos) {
             let path = group.paths[k]
-            if path.closed {
+            if path.closed, path.feature == .sparseInfill, path.pts.count >= 3 {
+                // An infill loop has no seam to hide: it starts at its point nearest the nozzle.
+                var loop = path.pts
+                let at = Self.splitAtNearestPoint(&loop, to: pos)
+                printOpen(Array(loop[at...]) + Array(loop[..<at]) + [loop[at]], path, &moves, ctx, edges, sameIsland: sameIsland)
+            } else if path.closed {
                 printLoopOrLine(path, seam: .nearest, &moves, ctx, edges, sameIsland: sameIsland, hints: nil)
             } else {
                 printOpen(tag == 1 ? path.pts.reversed() : path.pts, path, &moves, ctx, edges, sameIsland: sameIsland)
             }
         }
+    }
+
+    /// Largest group of infill paths whose order is searched exhaustively.
+    static let exactOrderLimit = 9
+    /// Largest group of infill paths for which a travel move's retraction is weighed when ordering.
+    static let retractionAwareLimit = 16
+    /// How much of the time a retraction takes is charged to a travel move that needs one, when
+    /// infill paths are ordered. At full weight the tours of the test models came out 2 % longer for
+    /// 5 % fewer retractions than at 0.4; at zero they were 0.5 % shorter with 14 % more retractions.
+    static let retractionWeight = 0.4
+
+    /// The order and direction in which to print the open sparse infill paths of one group so that
+    /// the travel between them is shortest, or nil when the group is something else.
+    ///
+    /// Nearest-first makes a poor tour of a handful of long paths: it takes the nearest end and then
+    /// has to cross the part for the rest. Up to `exactOrderLimit` paths every order and direction is
+    /// considered; above that the nearest-first tour is improved by reversing stretches of it and by
+    /// moving single paths for as long as that shortens it. A move that needs a retraction counts as
+    /// longer by `retractionWeight` of the distance the nozzle would travel in the time the retraction
+    /// takes. `exit` is where the nozzle is expected to go afterwards; the way there counts too.
+    private func infillOrder(_ paths: [ExtPath], _ ctx: LayerCtx, _ edges: EdgeSet, exit: Vec2?) -> [(path: Int, reversed: Bool)]? {
+        let n = paths.count
+        guard n >= 1 else { return nil }
+        for p in paths where p.closed || p.feature != .sparseInfill || p.pts.count < 2 { return nil }
+
+        // What a retraction costs, as travel distance.
+        var penalty = 0.0
+        let pr = cfg.s.printer
+        let retractLen = cfg.p.calibration == .retractionTower ? Calibration.retractLength(cfg, z: ctx.z) : retractLength(tool)
+        let weighed = n <= Self.retractionAwareLimit
+        if retractLen > 0, weighed {
+            let down = Swift.max(1, pr.retractSpeed), up = pr.deretractSpeed > 0 ? pr.deretractSpeed : down
+            let seconds = retractLen / down + retractLen / up + 2 * Swift.max(0, pr.zHop) / Swift.max(1, zSpeed)
+            penalty = Self.retractionWeight * seconds * cfg.speed(.travel, layer: ctx.index, width: 0, height: 0)
+        }
+        let minTravel = pr.minTravelForRetraction, onlyCrossing = cfg.p.retractOnlyWhenCrossingWalls
+
+        // State 2·i + o: path i printed forwards (o = 0) or backwards (o = 1). A state is entered at
+        // point `s` and left at point `s ^ 1`; point `m` is where the nozzle is now.
+        let m = 2 * n
+        var pts: [Vec2] = []
+        pts.reserveCapacity(m + 1)
+        for path in paths {
+            pts.append(path.pts[0])
+            pts.append(path.pts[path.pts.count - 1])
+        }
+        pts.append(pos)
+        // Whether a move crosses a wall is worth remembering: the search asks about the same pairs again and again.
+        var known = weighed ? [Double](repeating: -1, count: (m + 1) * (m + 1)) : []
+        func hop(_ u: Int, _ v: Int) -> Double {
+            if weighed, known[u * (m + 1) + v] >= 0 { return known[u * (m + 1) + v] }
+            var d = dist(pts[u], pts[v])
+            if penalty > 0, d >= minTravel, !(onlyCrossing && !edges.segmentCrosses(pts[u], pts[v])) { d += penalty }
+            if weighed {
+                known[u * (m + 1) + v] = d
+                known[v * (m + 1) + u] = d
+            }
+            return d
+        }
+        func leaving(_ s: Int) -> Double { exit.map { dist(pts[s ^ 1], $0) } ?? 0 }
+
+        if n <= Self.exactOrderLimit {
+            let full = (1 << n) - 1
+            var best = [Double](repeating: .infinity, count: (full + 1) * m)
+            var from = [Int8](repeating: -1, count: (full + 1) * m)
+            for s in 0..<m { best[(1 << (s >> 1)) * m + s] = hop(m, s) }
+            for mask in 1...full {
+                for s in 0..<m where mask & (1 << (s >> 1)) != 0 {
+                    let base = best[mask * m + s]
+                    if base == .infinity { continue }
+                    for t in 0..<m where mask & (1 << (t >> 1)) == 0 {
+                        let k = (mask | (1 << (t >> 1))) * m + t
+                        let v = base + hop(s ^ 1, t)
+                        if v < best[k] - 1e-9 {
+                            best[k] = v
+                            from[k] = Int8(s)
+                        }
+                    }
+                }
+            }
+            var end = 0
+            var endCost = Double.infinity
+            for s in 0..<m {
+                let v = best[full * m + s] + leaving(s)
+                if v < endCost - 1e-9 {
+                    endCost = v
+                    end = s
+                }
+            }
+            var order: [(path: Int, reversed: Bool)] = []
+            var mask = full, s = end
+            while true {
+                order.append((s >> 1, s & 1 == 1))
+                let prev = Int(from[mask * m + s])
+                mask &= ~(1 << (s >> 1))
+                if prev < 0 || mask == 0 { break }
+                s = prev
+            }
+            return order.reversed()
+        }
+
+        // Nearest first, then improved.
+        var seq: [Int] = []
+        seq.reserveCapacity(n)
+        var index = NearestIndex(points: Self.indexPoints(paths), pathCount: n)
+        var at = pos
+        while let (k, tag) = index.popNearest(to: at) {
+            let s = 2 * k + (tag == 1 ? 1 : 0)
+            seq.append(s)
+            at = pts[s ^ 1]
+        }
+        guard seq.count == n else { return nil }
+        let window = n > 80 ? 40 : n
+        /// Cost of going from point `u` on to the state at tour position `k`, or to the exit after the last one.
+        func onward(_ u: Int, _ k: Int) -> Double {
+            k < n ? hop(u, seq[k]) : (exit.map { dist(pts[u], $0) } ?? 0)
+        }
+        for _ in 0..<6 {
+            var improved = false
+            // Reverse a stretch of the tour (every path in it then runs the other way).
+            for i in 0..<n {
+                let before = i == 0 ? m : seq[i - 1] ^ 1
+                for j in i..<Swift.min(n, i + window) {
+                    let old = hop(before, seq[i]) + onward(seq[j] ^ 1, j + 1)
+                    let new = hop(before, seq[j] ^ 1) + onward(seq[i], j + 1)
+                    if new < old - 1e-6 {
+                        var a = i, b = j
+                        while a < b {
+                            let t = seq[a]
+                            seq[a] = seq[b] ^ 1
+                            seq[b] = t ^ 1
+                            a += 1
+                            b -= 1
+                        }
+                        if a == b { seq[a] ^= 1 }
+                        improved = true
+                    }
+                }
+            }
+            // Move one path to a better place in the tour, either way round.
+            for i in 0..<n {
+                let s = seq[i]
+                let before = i == 0 ? m : seq[i - 1] ^ 1
+                // What taking the path out saves.
+                let saved = hop(before, s) + onward(s ^ 1, i + 1) - onward(before, i + 1)
+                var bestGain = 1e-6, bestAt = -1, bestState = s
+                // Slot g: between positions g - 1 and g of the tour without the path.
+                let lo = Swift.max(0, i - window), hi = Swift.min(n - 1, i + window)
+                for g in lo...hi where g != i {
+                    let leftIdx = g < i ? g - 1 : g, rightIdx = g < i ? g : g + 1
+                    let left = leftIdx < 0 ? m : seq[leftIdx] ^ 1
+                    for state in [s, s ^ 1] {
+                        let cost = hop(left, state) + onward(state ^ 1, rightIdx) - onward(left, rightIdx)
+                        if saved - cost > bestGain {
+                            bestGain = saved - cost
+                            bestAt = g
+                            bestState = state
+                        }
+                    }
+                }
+                if bestAt >= 0 {
+                    seq.remove(at: i)
+                    seq.insert(bestState, at: bestAt)
+                    improved = true
+                }
+            }
+            if !improved { break }
+        }
+        return seq.map { ($0 >> 1, $0 & 1 == 1) }
     }
 
     /// End points of open paths and a sample of loop vertices, for nearest-neighbour ordering.
@@ -515,6 +705,7 @@ struct ToolPlanner {
     private mutating func printOpen(_ pts: [Vec2], _ path: ExtPath, _ moves: inout [ToolMove], _ ctx: LayerCtx,
                                     _ edges: EdgeSet, sameIsland: Bool) {
         guard pts.count >= 2 else { return }
+        if layerFirst == nil { layerFirst = pts[0] }
         travel(to: pts[0], &moves, ctx, edges, sameIsland: sameIsland)
         let fan = path.feature == .bridge ? ctx.bridgeFan : ctx.fan
         let zf = Float(ctx.z)
@@ -869,28 +1060,105 @@ struct ToolPlanner {
     /// Fills in `duration` for every move by running the layer through the firmware motion model
     /// (`MotionPlanner`): trapezoids under per-axis limits, with jerk-limited junction speeds.
     /// Returns the layer total in seconds.
+    ///
+    /// With arc fitting on, the runs of moves that go out as one `G2` / `G3` are timed as the firmware
+    /// runs that arc (`ArcSegmentation`), not as the polyline they replace; the arc's time is shared
+    /// among the replaced moves by length.
     static func estimate(_ moves: inout [ToolMove], start: Vec3, cfg: Cfg, layer: Int) -> Double {
+        var cache = ArcFitCache()
+        return estimate(&moves, start: start, cfg: cfg, layer: layer, arcs: &cache)
+    }
+
+    /// The arcs of a layer, kept between estimates of the same moves at other speeds (the cooling
+    /// slowdown runs several). Which moves join into one arc depends on their positions, which do not
+    /// change, and on where the feedrate changes along the path, which `key` records.
+    struct ArcFitCache {
+        var key: Int? = nil
+        var spans: [Int: ArcFitter.Span] = [:]
+    }
+
+    static func estimate(_ moves: inout [ToolMove], start: Vec3, cfg: Cfg, layer: Int, arcs cache: inout ArcFitCache) -> Double {
         let n = moves.count
         guard n > 0 else { return 0 }
-        let limits = MotionLimits(printer: cfg.s.printer)
+        let pr = cfg.s.printer
+        let limits = MotionLimits(printer: pr)
+        var arcs: [Int: ArcFitter.Span] = [:]
+        if cfg.p.arcFitting {
+            var hasher = Hasher()
+            hasher.combine(n)
+            for k in 1..<n where moves[k].feedrate != moves[k - 1].feedrate { hasher.combine(k) }
+            let key = hasher.finalize()
+            if cache.key != key {
+                cache.key = key
+                cache.spans = ArcFitter.fit(moves: moves, start: start, tolerance: cfg.p.arcTolerance)
+            }
+            arcs = cache.spans
+        }
+        let rule = ArcSegmentation.of(pr)
+        // G-code coordinates: the writer rounds an arc's end points in these.
+        let origin = Vec2(pr.originAtCenter ? pr.bedWidth / 2 : 0, pr.originAtCenter ? pr.bedDepth / 2 : 0)
         var blocks = [MotionBlock]()
         blocks.reserveCapacity(n)
+        // Arcs: the moves each one replaces and the blocks that stand for it.
+        var spans: [(first: Int, last: Int, block: Int, count: Int)] = []
+        var blockOf = [Int](repeating: -1, count: n)
         var prev = start
         // A retraction sets no acceleration of its own: the firmware still has the one of the move before
         // it (Klipper's planner reads it for extruder-only moves too).
         var accel = Float(cfg.acceleration(.travel, layer: layer))
-        for m in moves {
+        var i = 0
+        while i < n {
+            let m = moves[i]
+            if let arc = arcs[i] {
+                let last = moves[arc.last]
+                if let p = ArcFitter.printed(arc, start: Vec2(Double(prev.x), Double(prev.y)) - origin,
+                                             end: Vec2(Double(last.x), Double(last.y)) - origin,
+                                             centre: Vec2(arc.cx, arc.cy) - origin),
+                   let path = ArcPath(from: p.start, to: p.end, offset: p.offset, clockwise: arc.clockwise) {
+                    accel = Float(cfg.acceleration(m.feature, layer: layer))
+                    let points = path.points(rule)
+                    let e = Float(arc.e) / Float(points.count)
+                    var from = Vec2(Double(prev.x), Double(prev.y)) - origin
+                    spans.append((i, arc.last, blocks.count, points.count))
+                    for q in points {
+                        blocks.append(MotionBlock(delta: SIMD4(Float(q.x - from.x), Float(q.y - from.y), 0, e),
+                                                  feed: m.feedrate, accel: accel))
+                        from = q
+                    }
+                    prev = Vec3(last.x, last.y, last.z)
+                    i = arc.last + 1
+                    continue
+                }
+            }
             let p = Vec3(m.x, m.y, m.z)
             let d = p - prev
             prev = p
             // Travel carries no filament; a retraction is the extruder moving on its own.
             let e: Float = m.feature == .travel ? 0 : m.e
             if m.feature != .retract && m.feature != .unretract { accel = Float(cfg.acceleration(m.feature, layer: layer)) }
+            blockOf[i] = blocks.count
             blocks.append(MotionBlock(delta: SIMD4(d.x, d.y, d.z, e), feed: m.feedrate, accel: accel))
+            i += 1
         }
         var durations = [Float]()
         let total = MotionPlanner.plan(blocks, limits: limits, durations: &durations)
-        for i in 0..<n { moves[i].duration = durations[i] }
+        for k in 0..<n where blockOf[k] >= 0 { moves[k].duration = durations[blockOf[k]] }
+        for span in spans {
+            var time: Float = 0
+            for b in span.block..<(span.block + span.count) { time += durations[b] }
+            var length: Float = 0
+            var lengths = [Float]()
+            lengths.reserveCapacity(span.last - span.first + 1)
+            for k in span.first...span.last {
+                let a = k == 0 ? start : Vec3(moves[k - 1].x, moves[k - 1].y, moves[k - 1].z)
+                let l = simd_length(Vec3(moves[k].x, moves[k].y, moves[k].z) - a)
+                lengths.append(l)
+                length += l
+            }
+            for k in span.first...span.last {
+                moves[k].duration = length > 0 ? time * lengths[k - span.first] / length : time / Float(lengths.count)
+            }
+        }
         return total
     }
 

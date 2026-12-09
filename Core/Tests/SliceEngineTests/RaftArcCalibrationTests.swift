@@ -300,10 +300,22 @@ final class RaftArcCalibrationTests: XCTestCase {
         var fitted = r
         fitted.settings.process.arcFitting = true
         let arcGCode = GCodeWriter.gcode(for: fitted)
-        // Planning does not depend on the switch, so the two files describe the same toolpath.
+        // The toolpath does not depend on the switch, only its timing does: sliced with arc fitting on, the
+        // time lines describe the arcs as the firmware runs them, and a layer slowed for cooling is slowed
+        // to that time. Without the time lines and feedrates the two files are the same.
         let sliced = try slice(project([id]) { $0.process.arcFitting = true })
         XCTAssertEqual(sliced.moveCount, r.moveCount)
-        XCTAssertEqual(GCodeWriter.gcode(for: sliced), arcGCode)
+        func path(_ gcode: String) -> [String] {
+            gcode.split(separator: "\n").compactMap { raw in
+                guard !raw.hasPrefix(";"), !raw.hasPrefix("M73") else { return nil }
+                let words = raw.split(separator: ";", omittingEmptySubsequences: false)[0].split(separator: " ")
+                let kept = words.filter { !$0.hasPrefix("F") }
+                return kept.count > 1 || words.count == 1 ? kept.joined(separator: " ") : nil
+            }
+        }
+        XCTAssertEqual(path(GCodeWriter.gcode(for: sliced)), path(arcGCode))
+        // (Arcs run a little faster or slower than their polyline: fewer, gentler corners, but a longer path.)
+        XCTAssertEqual(sliced.stats.totalTime, r.stats.totalTime, accuracy: r.stats.totalTime * 0.03, id)
 
         let a = analyse(lineGCode), b = analyse(arcGCode)
         XCTAssertEqual(a.arcs, 0)

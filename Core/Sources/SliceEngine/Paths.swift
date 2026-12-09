@@ -261,9 +261,6 @@ enum PathBuilder {
             }
             return runs
         }
-        /// Direction for bridge infill over the sparse infill below: the one that crosses the most of
-        /// its lines, so each thread spans the shortest gaps. The layer's own fill direction is kept
-        /// when it does about as well.
         /// The point the sparse pattern of these polygons is laid out from: the centre of the model
         /// that covers most of them (see `sparseLines`).
         func patternOrigin(of polys: [Polygon]) -> Vec2 {
@@ -276,6 +273,9 @@ enum PathBuilder {
             let k = Footprint.owner(of: lo, hi, among: footprints) ?? 0
             return footprints[k].centre
         }
+        /// Direction for bridge infill over the sparse infill below: the one that crosses the most of
+        /// its lines, so each thread spans the shortest gaps. The layer's own fill direction is kept
+        /// when it does about as well.
         func bridgeInfillAngle(_ bridge: Region) -> Double {
             guard let below = surfacesBelow, i > 0 else { return solidAngle }
             var segments: [(dir: Vec2, len: Double)] = []
@@ -307,7 +307,14 @@ enum PathBuilder {
             for zone in below.zones where zone.density < 99.9 {
                 collect(zone.region, density: zone.density, pattern: zone.pattern)
             }
-            guard !segments.isEmpty else { return solidAngle }
+            if segments.isEmpty {
+                // Nothing printed underneath (0 % infill): a real bridge, which runs the way that lets
+                // its threads rest on the walls and the ledge line at both ends over the shortest span.
+                guard !below.hollow.isEmpty else { return solidAngle }
+                let printed = Region(polygons: belowPolys).subtracting(below.hollow).polygons(minArea: 0.05)
+                return bridgeAngle(polys: bridge.polygons(minArea: 0.05), below: EdgeSet(polygons: printed),
+                                   fallback: solidAngle, shortestLongest: true)
+            }
             // Lines crossed per millimetre of thread ∝ Σ length · |sin(angle between)|.
             func crossings(_ angle: Double) -> Double {
                 let u = Vec2(cos(angle), sin(angle))
@@ -374,14 +381,19 @@ enum PathBuilder {
             add(pieces, feature: .solidInfill, width: solidW, ePerMM: solidE, ordered: false)
         }
         // Sparse infill first, then solid areas, visible top surface last.
+        /// Concentric infill is handed over as closed loops, so that the planner can start each one
+        /// at the point nearest the nozzle; the other patterns are open lines.
+        func addSparse(_ lines: [[Vec2]], pattern: InfillPattern) {
+            let loops = pattern == .concentric
+            add(loops ? lines.map { $0.count > 3 && dist2($0[0], $0[$0.count - 1]) < 1e-10 ? Array($0.dropLast()) : $0 } : lines,
+                closed: loops, feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: false)
+        }
         if !s.sparse.isEmpty {
-            add(sparseLines(s.sparse, density: p.infillDensity, pattern: p.infillPattern),
-                feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: false)
+            addSparse(sparseLines(s.sparse, density: p.infillDensity, pattern: p.infillPattern), pattern: p.infillPattern)
         }
         // Modifier volumes: same idea, their own density and pattern.
         for zone in s.zones {
-            add(sparseLines(zone.region, density: zone.density, pattern: zone.pattern),
-                feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: false)
+            addSparse(sparseLines(zone.region, density: zone.density, pattern: zone.pattern), pattern: zone.pattern)
         }
         if !s.solid.isEmpty {
             addRuns(solidRuns(s.solid, angle: solidAngle, monotonic: false), feature: .solidInfill, ordered: false)
@@ -497,7 +509,11 @@ enum PathBuilder {
     }
 
     /// Picks the direction that lets the most bridge lines rest on the layer below at both ends.
-    static func bridgeAngle(polys: [Polygon], below: EdgeSet, fallback: Double) -> Double {
+    /// Between directions that do equally well the one with the shorter lines wins: shorter on
+    /// average, or with `shortestLongest` the one whose longest line is shortest. The latter is for an
+    /// area held all the way round (a lid over a hollow interior), where every direction is anchored
+    /// and the average favours the diagonal, which has the longest span of all.
+    static func bridgeAngle(polys: [Polygon], below: EdgeSet, fallback: Double, shortestLongest: Bool = false) -> Double {
         guard !below.isEmpty else { return fallback }
         var bestAngle = fallback
         var bestScore = 0.0
@@ -507,6 +523,7 @@ enum PathBuilder {
             let rows = Fill.scan(polygons: polys, angle: ang, spacing: 1.2, phase: 0.37, minLength: 0.3)
             var anchored = 0.0
             var total = 0.0
+            var longest = 0.0
             var count = 0
             for r in 0..<rows.xs.count {
                 let row = rows.xs[r]
@@ -516,6 +533,7 @@ enum PathBuilder {
                     let a = rows.toWorld(row[x] + 0.05, rows.ys[r]), b = rows.toWorld(row[x + 1] - 0.05, rows.ys[r])
                     let ia = below.contains(a), ib = below.contains(b)
                     total += len
+                    longest = Swift.max(longest, len)
                     count += 1
                     if ia && ib {
                         anchored += len
@@ -527,7 +545,7 @@ enum PathBuilder {
             }
             guard count > 0, total > 0 else { continue }
             let score = anchored / total
-            let span = total / Double(count)
+            let span = shortestLongest ? longest : total / Double(count)
             if score > bestScore + 0.02 || (abs(score - bestScore) <= 0.02 && span < bestSpan - 0.01) {
                 bestScore = score
                 bestSpan = span

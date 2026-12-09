@@ -29,13 +29,17 @@ enum ArcFitter {
 
     /// Arcs for one layer, keyed by the index of the first move each one replaces.
     static func fit(layer: SlicedLayer, tolerance: Double) -> [Int: Span] {
-        let moves = layer.moves
+        fit(moves: layer.moves, start: layer.start, tolerance: tolerance)
+    }
+
+    /// The same for a layer still being planned: `start` is where the head is before the first move.
+    static func fit(moves: [ToolMove], start: Vec3, tolerance: Double) -> [Int: Span] {
         guard moves.count >= minSegments else { return [:] }
         let tol = Swift.max(0.001, tolerance)
         var out: [Int: Span] = [:]
 
         // Split the layer into runs of consecutive extrusion moves that share everything but position.
-        var px = Double(layer.start.x), py = Double(layer.start.y), pz = Double(layer.start.z)
+        var px = Double(start.x), py = Double(start.y), pz = Double(start.z)
         var runStart = -1                // index of the first move in the current run
         var pts: [Vec2] = []             // pts[0] = position before the run; pts[j] = end of move runStart + j - 1
         var ratio = 0.0                  // filament per mm of the run, for consistency
@@ -168,17 +172,25 @@ extension ArcFitter {
     /// end radii the firmware computes agree. Understood by Marlin (ARC_SUPPORT), Klipper
     /// ([gcode_arcs]) and RepRapFirmware. Returns nil when rounding leaves nothing sensible to print.
     static func command(_ arc: Span, start: Vec2, end: Vec2, centre: Vec2) -> String? {
+        guard let p = printed(arc, start: start, end: end, centre: centre) else { return nil }
+        var s = arc.clockwise ? "G2" : "G3"
+        s += " X" + number(p.end.x, 3) + " Y" + number(p.end.y, 3)
+        s += " I" + number(p.offset.x, 4) + " J" + number(p.offset.y, 4)
+        s += " E" + number(arc.e, 5)
+        return s
+    }
+
+    /// The arc as the firmware reads it from `command`: start and end at the G-code's three decimals
+    /// and the centre offset (`I`, `J`) at its four. Nil exactly when `command` is.
+    static func printed(_ arc: Span, start: Vec2, end: Vec2, centre: Vec2) -> (start: Vec2, end: Vec2, offset: Vec2)? {
         func r3(_ v: Double) -> Double { (v * 1000).rounded() / 1000 }
+        func r4(_ v: Double) -> Double { (v * 10000).rounded() / 10000 }
         let a = Vec2(r3(start.x), r3(start.y)), b = Vec2(r3(end.x), r3(end.y))
         guard dist(a, b) > 0.01 else { return nil }
         let c = recentre(cx: centre.x, cy: centre.y, from: a, to: b)
         let r = dist(c, a)
         guard r >= minRadius * 0.5, abs(r - arc.radius) < Swift.max(0.02, arc.radius * 0.01) else { return nil }
-        var s = arc.clockwise ? "G2" : "G3"
-        s += " X" + number(b.x, 3) + " Y" + number(b.y, 3)
-        s += " I" + number(c.x - a.x, 4) + " J" + number(c.y - a.y, 4)
-        s += " E" + number(arc.e, 5)
-        return s
+        return (a, b, Vec2(r4(c.x - a.x), r4(c.y - a.y)))
     }
 
     /// Fixed-point with trailing zeros trimmed, matching the rest of the G-code.

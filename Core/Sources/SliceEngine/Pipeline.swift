@@ -71,6 +71,9 @@ struct LayerSurfaces {
     /// printed as a solid line for the bridge threads to turn on.
     var ledge: Region = .empty
     var sparse: Region = .empty
+    /// Interior left empty because its infill density is zero. Nothing is printed there, so the first
+    /// solid layer above it is a bridge from wall to wall.
+    var hollow: Region = .empty
     /// Interior areas inside modifier volumes, filled with their own density and pattern.
     var zones: [FillZone] = []
 }
@@ -420,17 +423,23 @@ struct SlicePipeline {
                 surf[i].solid = surf[i].solid.subtracting(bridged[i])
             }
             // The bridge threads turn round just inside the wall, where the infill layer below has
-            // little to offer them: that layer gets one solid line along the wall to carry the turns.
+            // little to offer them, and a hollow interior nothing at all: that layer gets one solid line
+            // along the wall to carry the turns.
             let ledges: [Region] = parallelMap(n) { i in
-                guard i + 1 < n, !bridged[i + 1].isEmpty, !sb.value[i].sparse.isEmpty, !cancel() else { return .empty }
+                guard i + 1 < n, !bridged[i + 1].isEmpty, !cancel() else { return .empty }
+                let here = sb.value[i]
+                let open = here.sparse.isEmpty ? here.hollow
+                    : (here.hollow.isEmpty ? here.sparse : here.sparse.union(here.hollow))
+                if open.isEmpty { return .empty }
                 let line = pcfg.spacing(pcfg.wallWidths(layer: i).inner, zs[i].height)
-                let ring = sb.value[i].sparse.intersection(bridged[i + 1].offset(line))
+                let ring = open.intersection(bridged[i + 1].offset(line))
                     .subtracting(gb.value[i].inner.offset(-line))
                 return ring.isEmpty || ring.area() < line * 2 ? .empty : ring
             }
             for i in 0..<n where !ledges[i].isEmpty {
                 surf[i].ledge = ledges[i]
-                surf[i].sparse = surf[i].sparse.subtracting(ledges[i])
+                if !surf[i].sparse.isEmpty { surf[i].sparse = surf[i].sparse.subtracting(ledges[i]) }
+                if !surf[i].hollow.isEmpty { surf[i].hollow = surf[i].hollow.subtracting(ledges[i]) }
             }
             surfacesByPart.append(surf)
         }
@@ -755,6 +764,8 @@ struct SlicePipeline {
                 out.solid = out.solid.isEmpty ? zone : out.solid.union(zone)
             } else if d > 0.01 {
                 out.zones.append(FillZone(region: zone, density: d, pattern: m.overrides.infillPattern ?? p.infillPattern))
+            } else {
+                out.hollow = out.hollow.isEmpty ? zone : out.hollow.union(zone)
             }
         }
 
@@ -762,11 +773,14 @@ struct SlicePipeline {
             out.solid = out.solid.isEmpty ? core : out.solid.union(core)
         } else if density > 0.01 {
             out.sparse = core
+        } else if !core.isEmpty {
+            out.hollow = out.hollow.isEmpty ? core : out.hollow.union(core)
         }
         return out
     }
 
-    /// The part of layer `i`'s internal solid fill that has only sparse infill under it.
+    /// The part of layer `i`'s internal solid fill that has only sparse infill under it, or nothing at
+    /// all where the interior is hollow (0 % infill).
     ///
     /// Lines laid there hang between the infill lines below, so they are printed as bridges: round
     /// threads at bridge speed with the bridge fan, which is also what other slicers do and why this
@@ -781,6 +795,7 @@ struct SlicePipeline {
         for zone in below.zones where zone.density < 99.9 {
             open = open.isEmpty ? zone.region : open.union(zone.region)
         }
+        if !below.hollow.isEmpty { open = open.isEmpty ? below.hollow : open.union(below.hollow) }
         if open.isEmpty { return .empty }
         let w = cfg.wallWidths(layer: i).infill
         let raw = solid.intersection(open)

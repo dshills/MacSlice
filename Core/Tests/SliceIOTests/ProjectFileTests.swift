@@ -400,6 +400,8 @@ final class ProjectFileTests: XCTestCase {
         let edited = try editManifest(data) { root in
             root["version"] = 99
             root["somethingNew"] = ["a": 1]
+            // A file from before profiles were stored by reference: `settings` is all it has.
+            root.removeValue(forKey: "profiles")
             var settings = root["settings"] as! [String: Any]
             var process = settings["process"] as! [String: Any]
             process.removeValue(forKey: "layerHeight")          // written before the setting existed

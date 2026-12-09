@@ -149,7 +149,6 @@ final class AppState: ObservableObject {
     }
 
     private enum Keys {
-        static let settings = "document.settings.v1"
         static let showOverhangs = "ui.showOverhangs"
         static let showAdvanced = "ui.showAdvancedSettings"
         static let autoSlice = "slice.auto"
@@ -167,11 +166,9 @@ final class AppState: ObservableObject {
             Keys.showOverhangs: false,
             Keys.showAdvanced: false,
         ])
-        var settings = ProfileLibrary.defaultSettings
-        if let data = defaults.data(forKey: Keys.settings),
-           let saved = PrintSettings.decodeLenient(data, defaults: settings) {
-            settings = saved
-        }
+        // Saved as the presets in use plus what was changed in them, so a built-in preset that a
+        // new version corrects is picked up here and the user's own changes are kept.
+        var settings = SettingsStore(defaults: defaults).load()
         // A calibration sweep belongs to the plate it was set up for, not to the next launch.
         settings.process.calibration = .none
         project = ProjectModel(objects: [], settings: settings)
@@ -370,9 +367,7 @@ final class AppState: ObservableObject {
     }
 
     private func persistSettings() {
-        if let data = try? JSONEncoder().encode(project.settings) {
-            defaults.set(data, forKey: Keys.settings)
-        }
+        SettingsStore(defaults: defaults).save(project.settings)
     }
 
     // MARK: - Viewport sync

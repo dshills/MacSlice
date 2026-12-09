@@ -388,6 +388,178 @@ final class SparsePatternTests: XCTestCase {
     /// Concentric infill is closed loops with no ends to hook, so its outermost loop has to do the
     /// bonding: it runs against the inner wall, close enough to fuse with it, and the loops inside
     /// step in by the line spacing of the density.
+    // MARK: Travel
+
+    struct TravelTally {
+        /// Travel into, between and out of sparse infill paths, mm, and the retractions on those moves.
+        var travel = 0.0
+        var retractions = 0
+        /// Sparse infill printed, mm.
+        var line = 0.0
+        /// The same travel if every layer's infill paths were taken nearest end first.
+        var nearestFirst = 0.0
+        var moves = 0
+    }
+
+    /// All travel that sparse infill causes: a travel move counts when the extrusion before it or the
+    /// one after it is sparse infill.
+    static func infillTravel(_ r: SliceResult) -> TravelTally {
+        var t = TravelTally()
+        struct Block {
+            var entry: Vec2
+            var paths: [(a: Vec2, b: Vec2)] = []
+            var exit: Vec2?
+        }
+        var blocks: [Block] = []
+        var prev = Vec2(0, 0)
+        var lastExtruded = Vec2(0, 0)
+        var pending = 0.0, pendingRetractions = 0, pendingMoves = 0
+        var wasSparse = false, travelled = true
+        for layer in r.layers {
+            for m in layer.moves {
+                let p = Vec2(Double(m.x), Double(m.y))
+                defer { prev = p }
+                if m.feature == .retract {
+                    pendingRetractions += 1
+                } else if m.feature == .travel {
+                    pending += dist(prev, p)
+                    if dist(prev, p) > 1e-6 { pendingMoves += 1 }
+                    travelled = true
+                } else if m.feature.isExtrusion, m.e > 0 {
+                    let sparse = m.feature == .sparseInfill
+                    if sparse || wasSparse {
+                        t.travel += pending
+                        t.retractions += pendingRetractions
+                        t.moves += pendingMoves
+                    }
+                    if sparse {
+                        t.line += dist(prev, p)
+                        if !wasSparse { blocks.append(Block(entry: lastExtruded)) }
+                        if !wasSparse || travelled {
+                            blocks[blocks.count - 1].paths.append((prev, p))
+                        } else {
+                            blocks[blocks.count - 1].paths[blocks[blocks.count - 1].paths.count - 1].b = p
+                        }
+                    } else if wasSparse {
+                        blocks[blocks.count - 1].exit = prev
+                    }
+                    pending = 0
+                    pendingRetractions = 0
+                    pendingMoves = 0
+                    wasSparse = sparse
+                    travelled = false
+                    lastExtruded = p
+                }
+            }
+        }
+        for block in blocks {
+            var left = block.paths
+            var at = block.entry
+            while !left.isEmpty {
+                var best = 0, flip = false, bestD = Double.infinity
+                for (k, path) in left.enumerated() {
+                    if dist(at, path.a) < bestD { bestD = dist(at, path.a); best = k; flip = false }
+                    if dist(at, path.b) < bestD { bestD = dist(at, path.b); best = k; flip = true }
+                }
+                let path = left.remove(at: best)
+                t.nearestFirst += bestD
+                at = flip ? path.a : path.b
+            }
+            if let exit = block.exit { t.nearestFirst += dist(at, exit) }
+        }
+        return t
+    }
+
+    /// Travel per metre of sparse infill on a gear, whose infill comes in several pieces per layer:
+    /// the figures stay under what was measured when this was written. (There the order of the
+    /// pieces also avoids moves across the gaps between teeth, which need a retraction.)
+    func testInfillTravelStaysShort() throws {
+        // Travel mm and retractions per metre of infill on the gear: as measured, plus a tenth.
+        let bounds: [InfillPattern: (travel: Double, retractions: Double)] = [
+            .grid: (385, 9.0), .lines: (190, 13.8), .triangles: (162, 4.8),
+            .cubic: (292, 9.6), .gyroid: (250, 6.8), .honeycomb: (298, 1.5),
+            .concentric: (118, 4.4),
+        ]
+        var report = ""
+        for pattern in InfillPattern.allCases {
+            var m = ProjectModel(settings: settings(pattern))
+            m.addMesh(Mesh.welded(triangleSoup: InfillAnchorTests.starPrism(InfillAnchorTests.gearOutline(), height: 6), name: "gear"),
+                      name: "gear")
+            let r = try SliceEngine.slice(objects: m.objects, settings: m.settings)
+            let t = Self.infillTravel(r)
+            XCTAssertGreaterThan(t.line, 1000, "\(pattern)")
+            let metres = t.line / 1000
+            let perMetre = t.travel / metres, retractions = Double(t.retractions) / metres
+            if let bound = bounds[pattern] {
+                XCTAssertLessThan(perMetre, bound.travel, "\(pattern): travel per metre of infill")
+                XCTAssertLessThan(retractions, bound.retractions, "\(pattern): retractions per metre of infill")
+            }
+            report += String(format: "  %@: %.2f m infill, %d travel moves, %.0f mm travel, %.1f mm/m, %d retractions, %.2f /m\n",
+                             "\(pattern)", metres, t.moves, t.travel, perMetre, t.retractions, retractions)
+        }
+        print("infill travel on a gear:\n" + report)
+    }
+
+    /// In a box no move between infill paths crosses a wall, so only the distance counts: the order
+    /// the paths are printed in needs less travel than taking the nearest end first.
+    func testInfillPathsAreOrderedForTheLeastTravel() throws {
+        var report = ""
+        var actual = 0.0, greedy = 0.0
+        for pattern in InfillPattern.allCases where pattern != .concentric {
+            let m = project(pattern, size: SIMD2(40, 25), offsets: [SIMD2(0, 0)])
+            let r = try SliceEngine.slice(objects: m.objects, settings: m.settings)
+            let t = Self.infillTravel(r)
+            XCTAssertGreaterThan(t.line, 1000, "\(pattern)")
+            XCTAssertLessThan(t.travel, t.nearestFirst * 1.02 + 1, "\(pattern): more travel than nearest first")
+            actual += t.travel
+            greedy += t.nearestFirst
+            report += String(format: "  %@: %d travel moves, %.0f mm travel, nearest first %.0f mm\n",
+                             "\(pattern)", t.moves, t.travel, t.nearestFirst)
+        }
+        print("infill travel in a box:\n" + report)
+        // Most layers of a box hold a single path, where there is nothing to choose; cubic has several.
+        XCTAssertLessThan(actual, greedy * 0.99, "ordering the infill paths saves no travel over nearest first")
+    }
+
+    /// A concentric loop starts at its point nearest the nozzle: the move into the infill is a step
+    /// off the wall, and the moves from loop to loop are no longer than loop corner to loop corner.
+    func testConcentricLoopsStartNearTheNozzle() throws {
+        // A box turned a little, so that no loop starts at a vertex by chance.
+        var m = ProjectModel(settings: settings(.concentric))
+        m.addMesh(Mesh.welded(triangleSoup: InfillAnchorTests.box(length: 30, width: 24, height: 6, degrees: 17), name: "box"),
+                  name: "box")
+        let r = try SliceEngine.slice(objects: m.objects, settings: m.settings)
+        let spacing = Self.lane / 0.15
+        var hops = 0, entries = 0
+        for layer in r.layers {
+            var prev = Vec2(Double(layer.start.x), Double(layer.start.y))
+            var pending = 0.0
+            var before: FeatureType?
+            for mv in layer.moves {
+                let p = Vec2(Double(mv.x), Double(mv.y))
+                defer { prev = p }
+                if mv.feature == .travel {
+                    pending += dist(prev, p)
+                } else if mv.feature.isExtrusion, mv.e > 0 {
+                    if mv.feature == .sparseInfill, pending > 0, let before {
+                        if before == .sparseInfill {
+                            hops += 1
+                            // From a corner the nearest point of the next loop is its corner.
+                            XCTAssertLessThan(pending, spacing * 1.45, "layer \(layer.index): step between loops")
+                        } else {
+                            entries += 1
+                            XCTAssertLessThan(pending, 1.5, "layer \(layer.index): move into the infill")
+                        }
+                    }
+                    pending = 0
+                    before = mv.feature
+                }
+            }
+        }
+        XCTAssertGreaterThan(hops, 30)
+        XCTAssertGreaterThan(entries, 10)
+    }
+
     func testConcentricOuterLoopBondsToTheWall() throws {
         let m = project(.concentric, size: SIMD2(24, 24), offsets: [SIMD2(12.5, -7.5)])
         let r = try SliceEngine.slice(objects: m.objects, settings: m.settings)
