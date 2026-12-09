@@ -127,3 +127,7 @@ Things to check before a real print:
 - Arc fitting needs firmware support: `ARC_SUPPORT` in Marlin, `[gcode_arcs]` in Klipper.
 - The default purge volume (140 mm³ per change) makes the wipe tower the largest part of a small multi-material print. Lower `process.purgeVolume` if your filaments allow it.
 - The time estimate models acceleration, corner speeds and Z limits. It reads about 7–10 % longer than PrusaSlicer's with cooling off, and differs more when minimum layer time kicks in, because the two apply that slowdown differently.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
