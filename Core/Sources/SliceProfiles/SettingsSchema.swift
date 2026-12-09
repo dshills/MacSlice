@@ -431,6 +431,16 @@ private func buildEntries() -> [Entry] {
     b.number("maxRetractAcceleration", \.printer.maxRetractAcceleration, "Retraction acceleration", unit: "mm/s²",
              100...50000, step: 50, advanced: true,
              "Extruder acceleration during retraction. Only used for the print-time estimate.")
+    b.number("zJerk", \.printer.zJerk, "Z jerk", unit: "mm/s", 0.1...50, step: 0.1, advanced: true,
+             "Largest instant speed change of the Z axis (Marlin M205 Z). Only used for the print-time estimate.")
+    b.number("eJerk", \.printer.eJerk, "Extruder jerk", unit: "mm/s", 0.1...50, step: 0.5, advanced: true,
+             "Largest instant speed change of the extruder (Marlin M205 E). Only used for the print-time estimate.")
+    b.number("maxExtruderSpeed", \.printer.maxExtruderSpeed, "Max extruder speed", unit: "mm/s", 1...500, step: 5,
+             advanced: true,
+             "Fastest the extruder feeds filament (Marlin M203 E). Retractions asked to go faster are timed at this speed. Only used for the print-time estimate.")
+    b.number("maxExtruderAcceleration", \.printer.maxExtruderAcceleration, "Max extruder acceleration", unit: "mm/s²",
+             100...100000, step: 100, advanced: true,
+             "Hardest the extruder accelerates (Marlin M201 E). Only used for the print-time estimate.")
 
     b.section(.printer, "Retraction")
     b.number("retractLength", \.printer.retractLength, "Retraction length", unit: "mm", 0...15, step: 0.1,

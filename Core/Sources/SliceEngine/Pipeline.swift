@@ -65,6 +65,11 @@ struct LayerSurfaces {
     var top: Region = .empty
     var bottom: Region = .empty
     var solid: Region = .empty
+    /// Solid fill lying on the sparse infill of the layer below, printed as bridge infill.
+    var bridge: Region = .empty
+    /// A band one line wide along the wall, under the ends of the bridge infill of the layer above:
+    /// printed as a solid line for the bridge threads to turn on.
+    var ledge: Region = .empty
     var sparse: Region = .empty
     /// Interior areas inside modifier volumes, filled with their own density and pattern.
     var zones: [FillZone] = []
@@ -83,9 +88,54 @@ struct VolumeSlices {
     var regions: [Region]
 }
 
+/// The XY bounding box of one model over its whole height. Sparse infill is laid out from its centre,
+/// so the pattern belongs to the model and moves with it.
+struct Footprint {
+    var min: Vec2
+    var max: Vec2
+
+    var centre: Vec2 { (min + max) * 0.5 }
+
+    init(min: Vec2, max: Vec2) {
+        self.min = min
+        self.max = max
+    }
+
+    init(_ mesh: Mesh) {
+        let b = mesh.bounds
+        min = Vec2(Double(b.min.x), Double(b.min.y))
+        max = Vec2(Double(b.max.x), Double(b.max.y))
+    }
+
+    /// The footprint an island of a part belongs to, given the island's bounding box: the one that
+    /// covers most of it, then the smaller one, then the earlier one. An island lies inside the
+    /// footprint of the model it was cut from, so this only has to choose when models overlap or
+    /// nest; the choice depends on nothing but how the models lie relative to one another.
+    static func owner(of lo: Vec2, _ hi: Vec2, among footprints: [Footprint]) -> Int? {
+        if footprints.count <= 1 { return footprints.isEmpty ? nil : 0 }
+        var best = -1
+        var bestCover = -1.0, bestArea = Double.infinity
+        for (k, f) in footprints.enumerated() {
+            let w = Swift.min(hi.x, f.max.x) - Swift.max(lo.x, f.min.x)
+            let h = Swift.min(hi.y, f.max.y) - Swift.max(lo.y, f.min.y)
+            // Whole hundredths of a mm², so that equal covers compare equal wherever the models stand.
+            let cover = w > 0 && h > 0 ? (w * h * 100).rounded() : (Swift.min(w, h) < 0 ? -1 : 0)
+            let area = ((f.max.x - f.min.x) * (f.max.y - f.min.y) * 100).rounded()
+            if cover > bestCover || (cover == bestCover && area < bestArea) {
+                best = k
+                bestCover = cover
+                bestArea = area
+            }
+        }
+        return best
+    }
+}
+
 /// Models that share a filament slot and the same overrides are sliced together as one part.
 struct Part {
     var members: [Int]
+    /// Where each member stands on the bed, in the order of `members`.
+    var footprints: [Footprint]
     var tool: Int
     var overrides: ObjectOverrides
     var cfg: Cfg
@@ -245,15 +295,17 @@ struct SlicePipeline {
             let tool = obj.extruder >= 0 && obj.extruder < slotCount ? obj.extruder : 0
             if let k = parts.firstIndex(where: { $0.tool == tool && $0.overrides == obj.overrides }) {
                 parts[k].members.append(mi)
+                parts[k].footprints.append(Footprint(meshes[mi]))
                 partOf[mi] = k
             } else {
                 partOf[mi] = parts.count
-                parts.append(Part(members: [mi], tool: tool, overrides: obj.overrides,
+                parts.append(Part(members: [mi], footprints: [Footprint(meshes[mi])], tool: tool, overrides: obj.overrides,
                                   cfg: Cfg(settings, tool: tool, overrides: obj.overrides)))
             }
         }
         let partCount = parts.count
         let cfgs = parts.map(\.cfg)
+        let footprints = parts.map(\.footprints)
 
         let zs = LayerPlanner.plan(objects: meshes, settings: settings)
         guard !zs.isEmpty else { throw SliceError.nothingToPrint }
@@ -352,11 +404,33 @@ struct SlicePipeline {
         for g in 0..<partCount {
             let gb = UncheckedBox(value: geomsByPart[g])
             let pcfg = cfgs[g]
-            let surf: [LayerSurfaces] = parallelMap(n) { i in
+            var surf: [LayerSurfaces] = parallelMap(n) { i in
                 defer { surfCounter.tick() }
                 if cancel() { return LayerSurfaces() }
                 if spiral && i >= pcfg.p.bottomLayers { return LayerSurfaces() }
                 return Self.classify(layer: i, geoms: gb.value, cover: coverBox.value, cfg: pcfg, modifiers: modBox.value)
+            }
+            // The first solid layer over sparse infill is laid across its lines, not onto a surface.
+            let sb = UncheckedBox(value: surf)
+            let bridged: [Region] = parallelMap(n) { i in
+                cancel() ? .empty : Self.bridgeOverInfill(layer: i, surfaces: sb.value, cfg: pcfg)
+            }
+            for i in 0..<n where !bridged[i].isEmpty {
+                surf[i].bridge = bridged[i]
+                surf[i].solid = surf[i].solid.subtracting(bridged[i])
+            }
+            // The bridge threads turn round just inside the wall, where the infill layer below has
+            // little to offer them: that layer gets one solid line along the wall to carry the turns.
+            let ledges: [Region] = parallelMap(n) { i in
+                guard i + 1 < n, !bridged[i + 1].isEmpty, !sb.value[i].sparse.isEmpty, !cancel() else { return .empty }
+                let line = pcfg.spacing(pcfg.wallWidths(layer: i).inner, zs[i].height)
+                let ring = sb.value[i].sparse.intersection(bridged[i + 1].offset(line))
+                    .subtracting(gb.value[i].inner.offset(-line))
+                return ring.isEmpty || ring.area() < line * 2 ? .empty : ring
+            }
+            for i in 0..<n where !ledges[i].isEmpty {
+                surf[i].ledge = ledges[i]
+                surf[i].sparse = surf[i].sparse.subtracting(ledges[i])
             }
             surfacesByPart.append(surf)
         }
@@ -410,7 +484,8 @@ struct SlicePipeline {
             for g in 0..<partCount {
                 plan.islands.append(contentsOf: PathBuilder.islands(layer: i, zs: zs, geom: partGeomBox.value[g][i],
                                                                     belowPolys: belowPolys, surfaces: surfBox.value[g][i],
-                                                                    cfg: cfgs[g]))
+                                                                    surfacesBelow: i > 0 ? surfBox.value[g][i - 1] : nil,
+                                                                    cfg: cfgs[g], footprints: footprints[g]))
             }
             if let hints = seamBox.value.seamEnforce { plan.seamEnforce = hints[i] }
             if let hints = seamBox.value.seamBlock { plan.seamBlock = hints[i] }
@@ -689,6 +764,41 @@ struct SlicePipeline {
             out.sparse = core
         }
         return out
+    }
+
+    /// The part of layer `i`'s internal solid fill that has only sparse infill under it.
+    ///
+    /// Lines laid there hang between the infill lines below, so they are printed as bridges: round
+    /// threads at bridge speed with the bridge fan, which is also what other slicers do and why this
+    /// one layer takes about 40 % more plastic than an ordinary solid layer. A visible top surface is
+    /// left alone, and so is a strip too narrow to span anything: it rests on the solid beside it.
+    static func bridgeOverInfill(layer i: Int, surfaces: [LayerSurfaces], cfg: Cfg) -> Region {
+        guard i > 0, i < surfaces.count else { return .empty }
+        let solid = surfaces[i].solid
+        if solid.isEmpty { return .empty }
+        let below = surfaces[i - 1]
+        var open = below.sparse
+        for zone in below.zones where zone.density < 99.9 {
+            open = open.isEmpty ? zone.region : open.union(zone.region)
+        }
+        if open.isEmpty { return .empty }
+        let w = cfg.wallWidths(layer: i).infill
+        let raw = solid.intersection(open)
+        if raw.isEmpty || raw.area() < w * w * 4 { return .empty }
+        let span = raw.opened(w * 1.5)
+        if span.isEmpty { return .empty }
+        // Carry the bridge a few lines onto the solid around it, so its threads have something to hold.
+        var bridge = span.offset(w * 3).intersection(solid)
+        // What is left over must still be wide enough for a fill of its own; slivers go with the bridge.
+        let rest = solid.subtracting(bridge)
+        if !rest.isEmpty {
+            let keep = rest.opened(w)
+            if keep.isEmpty { return solid }
+            // (`keep` is grown a hair first, or the edges it shares with `rest` would count as slivers)
+            let slivers = rest.subtracting(keep.offset(0.02))
+            if !slivers.isEmpty, slivers.area() > 0.01 { bridge = bridge.union(slivers) }
+        }
+        return bridge
     }
 
     /// Area of layer `i` that overhangs the layer below by more than 60° — a hint that supports may be needed.

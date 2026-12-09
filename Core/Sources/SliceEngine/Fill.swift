@@ -229,7 +229,11 @@ enum Fill {
     ///   - monotonic: only extend a chain when every overlapping segment of the previous row is already printed,
     ///     so lines are always laid next to an existing neighbour from the same side.
     ///   - canConnect: optional veto for a connection (world coordinates).
-    static func link(_ rows: ScanRows, maxConnect: Double, monotonic: Bool,
+    ///   - zigzag: turn round at the end of each row — enter the next row at the end on the side the last
+    ///     one was left — whenever that end is within reach. Without it the nearer end wins, and rows
+    ///     that cross a narrow strip at a slant are then all printed the same way, joined by short cuts
+    ///     back across the strip that leave its far edge without a turn.
+    static func link(_ rows: ScanRows, maxConnect: Double, monotonic: Bool, zigzag: Bool = false,
                      canConnect: ((Vec2, Vec2) -> Bool)? = nil) -> [[Vec2]] {
         var used: [[Bool]] = rows.xs.map { [Bool](repeating: false, count: $0.count / 2) }
         var out: [[Vec2]] = []
@@ -260,19 +264,32 @@ enum Fill {
                     var best = -1
                     var bestD = maxC2
                     var bestStartsLeft = true
-                    for c in 0..<used[nr].count where !used[nr][c] {
-                        let ca = rows.xs[nr][c * 2], cb = rows.xs[nr][c * 2 + 1]
-                        let da = (ca - endX) * (ca - endX) + dy * dy
-                        let db = (cb - endX) * (cb - endX) + dy * dy
-                        if da < bestD {
-                            bestD = da
-                            best = c
-                            bestStartsLeft = true
+                    if zigzag {
+                        for c in 0..<used[nr].count where !used[nr][c] {
+                            let cx = rows.xs[nr][c * 2 + (leftToRight ? 1 : 0)]
+                            let d = (cx - endX) * (cx - endX) + dy * dy
+                            if d < bestD {
+                                bestD = d
+                                best = c
+                                bestStartsLeft = !leftToRight
+                            }
                         }
-                        if db < bestD {
-                            bestD = db
-                            best = c
-                            bestStartsLeft = false
+                    }
+                    if best < 0 {
+                        for c in 0..<used[nr].count where !used[nr][c] {
+                            let ca = rows.xs[nr][c * 2], cb = rows.xs[nr][c * 2 + 1]
+                            let da = (ca - endX) * (ca - endX) + dy * dy
+                            let db = (cb - endX) * (cb - endX) + dy * dy
+                            if da < bestD {
+                                bestD = da
+                                best = c
+                                bestStartsLeft = true
+                            }
+                            if db < bestD {
+                                bestD = db
+                                best = c
+                                bestStartsLeft = false
+                            }
                         }
                     }
                     guard best >= 0 else { break }
@@ -324,6 +341,35 @@ enum Fill {
         return out
     }
 
+    /// Rows that fill one connected area with a whole number of lines.
+    ///
+    /// Where fill lines run along an edge, what fits across the area is a whole number of rows, and on
+    /// a fixed grid that number is a matter of luck: a strip 2.2 rows wide gets two rows or three, 10 %
+    /// too little plastic or 35 % too much. So the rows are fitted to the area instead: the spacing is
+    /// stretched or squeezed, by no more than `maxAdjust`, until a whole number of rows spans the area
+    /// measured across the lines, and the rows are centred in it. The caller scales the extrusion with
+    /// the spacing, so the volume laid down stays that of the area.
+    /// - Parameter polygons: one connected area (outline and holes).
+    /// - Returns: the row spacing to use and the `phase` that places the rows for `solid`.
+    static func fitRows(_ polygons: [Polygon], angle: Double, spacing: Double,
+                        maxAdjust: Double = 0.2) -> (spacing: Double, phase: Double) {
+        let c = cos(angle), s = sin(angle)
+        var lo = Double.infinity, hi = -Double.infinity
+        for p in polygons {
+            for q in p {
+                let y = -q.x * s + q.y * c
+                lo = Swift.min(lo, y)
+                hi = Swift.max(hi, y)
+            }
+        }
+        let extent = hi - lo
+        // Thinner than half a line: nothing to fit, leave it to the shared grid.
+        guard spacing > 1e-6, extent.isFinite, extent >= spacing * 0.5 else { return (spacing, spacing * 0.5) }
+        let rows = Swift.max(1, (extent / spacing).rounded())
+        let fitted = Swift.max(spacing * (1 - maxAdjust), Swift.min(spacing * (1 + maxAdjust), extent / rows))
+        return (fitted, lo + (extent - (rows - 1) * fitted) / 2)
+    }
+
     /// Solid rectilinear fill: tightly spaced zig-zag lines.
     ///
     /// The turns of a zig-zag lay down plastic as well as the lines, so a fill whose lines run right up
@@ -333,12 +379,15 @@ enum Fill {
     /// so the turn runs in a lane of its own beside the wall; a line end with no turn still reaches the
     /// edge of the area; and a line too close to the edge to have a lane (it runs along the edge, or the
     /// area is thinner than a line there) is kept whole.
+    ///
+    /// `phase` places the rows (see `fitRows`); without it they sit on a grid shared by the whole layer.
     static func solid(polygons: [Polygon], lanes: [Polygon]? = nil, angle: Double, spacing: Double,
-                      monotonic: Bool = true) -> [[Vec2]] {
-        let full = scan(polygons: polygons, angle: angle, spacing: spacing, phase: spacing * 0.5, minLength: spacing * 0.4)
+                      phase: Double? = nil, monotonic: Bool = true) -> [[Vec2]] {
+        let phase = phase ?? spacing * 0.5
+        let full = scan(polygons: polygons, angle: angle, spacing: spacing, phase: phase, minLength: spacing * 0.4)
         guard let lanes else { return link(full, maxConnect: spacing * 3.5, monotonic: monotonic) }
-        let inner = scan(polygons: lanes, angle: angle, spacing: spacing, phase: spacing * 0.5, minLength: spacing * 0.4)
-        var out = link(inner, maxConnect: spacing * 3.5, monotonic: monotonic)
+        let inner = scan(polygons: lanes, angle: angle, spacing: spacing, phase: phase, minLength: spacing * 0.4)
+        var out = link(inner, maxConnect: spacing * 3.5, monotonic: monotonic, zigzag: true)
         guard !full.ys.isEmpty else { return out }
 
         // Both scans share one row grid; `innerRow[k]` is the lane row at the height of full row k.
@@ -436,7 +485,8 @@ enum Fill {
     /// How far an anchor overlaps the wall it runs along, as a fraction of the infill line width. An
     /// anchor has open space on its other side, so it can sit closer to the wall than solid infill does.
     static let anchorWallOverlap = 0.25
-    /// Length of the hook that ties an unjoined infill line end to the wall, in line widths.
+    /// Length of the hook that ties an unjoined infill line end to the wall, in line spacings (the
+    /// centre distance of fused lines), which is the unit PrusaSlicer's 600 % anchor comes out in.
     static let anchorHookWidths = 6.0
     /// The gyroid's period in units of the plain-line spacing (line width / density). At 2.44 its line
     /// length per area equals that of parallel lines one line width wide; PrusaSlicer spaces by the
@@ -444,33 +494,46 @@ enum Fill {
     static let gyroidPeriodFactor = 2.33
 
     /// Sparse infill for one layer.
+    ///
+    /// The pattern belongs to the object, not to the bed: it is laid out from `origin`, the centre of
+    /// the object's bounding box, so moving the object moves its infill with it, and the straight-line
+    /// patterns come out symmetric about that point. Lines, grid and triangles put a line of every
+    /// direction through the origin; cubic does too at Z = 0 and drifts sideways with height; the
+    /// honeycomb centres a hexagon on it; the gyroid is the surface through it.
     /// - Parameters:
+    ///   - region: the area being filled (kept for callers; the patterns work from `polygons`).
     ///   - polygons: boundary the infill lines are clipped to. With anchoring this is the centre line
     ///     of the anchors, so it should sit half a line spacing inside the area to be filled.
     ///   - lineSpacing: centre distance that plain parallel lines would need for the requested density.
+    ///   - z: height of the layer, for the patterns that change with height.
     ///   - anchorWidth: infill line width. When positive, line ends are joined along the boundary into
     ///     long continuous paths hooked to the wall; zero keeps the lines as plain clipped segments.
     ///   - lane: centre distance at which two neighbouring infill lines fuse.
+    ///   - origin: the point the pattern is laid out from.
     static func sparse(pattern: InfillPattern, region: Region, polygons: [Polygon], edges: EdgeSet,
                        lineSpacing s: Double, baseAngle: Double, layerIndex: Int, z: Double,
-                       anchorWidth: Double = 0, lane: Double = 0) -> [[Vec2]] {
+                       anchorWidth: Double = 0, lane: Double = 0, origin: Vec2 = Vec2(0, 0)) -> [[Vec2]] {
         let anchored = anchorWidth > 0
-        func finish(_ raw: [[Vec2]]) -> [[Vec2]] {
+        let fused = lane > 0 ? lane : anchorWidth
+        func finish(_ raw: [[Vec2]], avoidOwnLine: Bool = true) -> [[Vec2]] {
             guard anchored else { return raw }
-            return anchor(raw, contours: polygons, lane: lane > 0 ? lane : anchorWidth,
-                          maxConnect: anchorMaxConnect, hook: anchorHookWidths * anchorWidth)
+            return anchor(raw, contours: polygons, lane: fused, maxConnect: anchorMaxConnect,
+                          hook: anchorHookWidths * fused, avoidOwnLine: avoidOwnLine)
         }
+        /// Scan-line offset that puts a line of direction `angle` through the origin.
+        func through(_ angle: Double) -> Double { -origin.x * sin(angle) + origin.y * cos(angle) }
         let connect = boundaryConnector(edges)
         switch pattern {
         case .lines:
             let ang = baseAngle + (layerIndex % 2 == 0 ? 0 : .pi / 2)
-            let rows = scan(polygons: polygons, angle: ang, spacing: s, minLength: 0.4)
-            if anchored { return finish(lines(rows)) }
+            let rows = scan(polygons: polygons, angle: ang, spacing: s, phase: through(ang), minLength: 0.4)
+            if anchored { return finish(lines(rows), avoidOwnLine: false) }
             return link(rows, maxConnect: s * 2.2, monotonic: false, canConnect: connect)
         case .grid:
             var out: [[Vec2]] = []
             for k in 0..<2 {
-                let rows = scan(polygons: polygons, angle: baseAngle + Double(k) * .pi / 2, spacing: s * 2, minLength: 0.4)
+                let ang = baseAngle + Double(k) * .pi / 2
+                let rows = scan(polygons: polygons, angle: ang, spacing: s * 2, phase: through(ang), minLength: 0.4)
                 if anchored {
                     out.append(contentsOf: lines(rows))
                 } else {
@@ -481,27 +544,103 @@ enum Fill {
         case .triangles:
             var out: [[Vec2]] = []
             for k in 0..<3 {
-                let rows = scan(polygons: polygons, angle: baseAngle + Double(k) * .pi / 3, spacing: s * 3, minLength: 0.4)
+                let ang = baseAngle + Double(k) * .pi / 3
+                let rows = scan(polygons: polygons, angle: ang, spacing: s * 3, phase: through(ang), minLength: 0.4)
                 out.append(contentsOf: lines(rows))
             }
             return finish(out)
         case .cubic:
             var out: [[Vec2]] = []
             // Three plane families tilted 54.7° from horizontal: each line set drifts sideways with Z.
+            // The drift depends on the height alone, so the planes run on unbroken from layer to layer.
             let shift = z * 0.70710678
             for k in 0..<3 {
-                let rows = scan(polygons: polygons, angle: baseAngle + Double(k) * 2 * .pi / 3, spacing: s * 3,
-                                phase: shift, minLength: 0.4)
+                let ang = baseAngle + Double(k) * 2 * .pi / 3
+                let rows = scan(polygons: polygons, angle: ang, spacing: s * 3,
+                                phase: through(ang) + shift, minLength: 0.4)
                 out.append(contentsOf: lines(rows))
             }
             return finish(out)
         case .concentric:
-            return concentric(region: region, spacing: s).map { loop in loop + [loop[0]] }
+            return concentricLoops(boundary: polygons, spacing: s, lane: fused).map { loop in loop + [loop[0]] }
         case .honeycomb:
-            return finish(clipAll(honeycomb(bounds: region.bounds, side: s * 1.54, lineWidth: Swift.min(0.5, s * 0.3)), edges))
+            // `s` is the distance between the snakes that draw the cells, so a hexagon is 2·s across
+            // its flats. The snakes run along a different edge direction on each of three layers; the
+            // cells themselves stay where they are, because the frame turns about a hexagon's centre.
+            // That centre is the origin, which makes the honeycomb of a symmetric part symmetric.
+            // (PrusaSlicer has the same cells and layer cycle with the hexagon (s, side) off-centre.)
+            let side = s / 0.8660254
+            let frame = PatternFrame(origin: origin, angle: baseAngle - Double(layerIndex % 3) * .pi / 3)
+            let centre = Vec2(0, 2 * side)          // a hexagon centre of the pattern as generated
+            let b = frame.localBounds(polygons).offsetBy(dx: centre.x, dy: centre.y)
+            let snakes = honeycomb(bounds: b, side: side, gap: fused > 0 ? fused : Swift.min(0.5, s * 0.3))
+            return finish(clipAll(snakes.map { $0.map { frame.world($0 - centre) } }, edges))
         case .gyroid:
-            return finish(clipAll(gyroid(bounds: region.bounds, period: s * gyroidPeriodFactor, z: z), edges))
+            // The surface sin y·cos x + sin x·cos z + sin z·cos y = 0 about the origin, which is the
+            // generator's own surface moved a quarter period along each axis.
+            let period = s * gyroidPeriodFactor
+            let q = period / 4
+            let frame = PatternFrame(origin: origin, angle: baseAngle - .pi / 4)
+            let b = frame.localBounds(polygons).offsetBy(dx: -q, dy: -q)
+            let waves = gyroid(bounds: b, period: period, z: z - q)
+            return finish(clipAll(waves.map { $0.map { frame.world(Vec2($0.x + q, $0.y + q)) } }, edges))
         }
+    }
+
+    /// A pattern's own coordinate frame: turned by `angle` about `origin`.
+    struct PatternFrame {
+        let origin: Vec2
+        let cosA: Double, sinA: Double
+
+        init(origin: Vec2, angle: Double) {
+            self.origin = origin
+            cosA = cos(angle)
+            sinA = sin(angle)
+        }
+
+        @inline(__always) func local(_ p: Vec2) -> Vec2 {
+            let d = p - origin
+            return Vec2(d.x * cosA + d.y * sinA, -d.x * sinA + d.y * cosA)
+        }
+
+        @inline(__always) func world(_ p: Vec2) -> Vec2 {
+            Vec2(p.x * cosA - p.y * sinA, p.x * sinA + p.y * cosA) + origin
+        }
+
+        /// Bounding box of the polygons in this frame.
+        func localBounds(_ polygons: [Polygon]) -> CGRect {
+            var lo = Vec2(.infinity, .infinity), hi = Vec2(-.infinity, -.infinity)
+            for poly in polygons {
+                for p in poly {
+                    let q = local(p)
+                    lo = Vec2(Swift.min(lo.x, q.x), Swift.min(lo.y, q.y))
+                    hi = Vec2(Swift.max(hi.x, q.x), Swift.max(hi.y, q.y))
+                }
+            }
+            guard lo.x <= hi.x, lo.y <= hi.y else { return .zero }
+            return CGRect(x: lo.x, y: lo.y, width: hi.x - lo.x, height: hi.y - lo.y)
+        }
+    }
+
+    /// Sparse concentric infill: loops stepping inward by `spacing`, the first one on `boundary`
+    /// itself. The boundary is where the anchors of the other patterns run, so the outermost loop
+    /// lies against the inner wall and bonds to it, and everything inside hangs on that loop's layers.
+    /// A loop is kept only where a line of width `lane` still fits inside it.
+    static func concentricLoops(boundary: [Polygon], spacing: Double, lane: Double, maxLoops: Int = 400) -> [Polygon] {
+        guard spacing > 1e-3, !boundary.isEmpty else { return [] }
+        var out = boundary
+        let base = Region(polygons: boundary)
+        let half = Swift.max(0.05, lane / 2)
+        var d = spacing
+        for _ in 1..<maxLoops {
+            let r = base.offset(-(d + half))
+            if r.isEmpty { break }
+            let polys = r.offset(half).polygons(minArea: half * half)
+            if polys.isEmpty { break }
+            out.append(contentsOf: polys)
+            d += spacing
+        }
+        return out
     }
 
     // MARK: Anchoring
@@ -513,13 +652,26 @@ enum Fill {
     /// joined by the stretch of contour between them. An end left without a partner gets a short hook
     /// along the contour instead. Because a joint only ever uses the stretch between two neighbouring
     /// ends, joints never overlap one another, never leave the region and never cross a wall.
+    ///
+    /// A line that meets the wall at a shallow angle runs beside the wall for a while before it gets
+    /// there. A joint or hook laid along that stretch would be printed on top of the line itself, so
+    /// with `avoidOwnLine` the boundary is closed to anchors wherever the line an end belongs to is
+    /// nearer than a fused line (the last bit of the line, where every anchor has to turn into it,
+    /// does not count). PrusaSlicer's triangles show the same rule. Plain lines are exempt: where a
+    /// wall runs within about 28° of them every one of their joints would be refused, and the zig-zag
+    /// would fall apart into single lines.
     /// - Parameters:
     ///   - contours: boundary of the region the lines were clipped to (outer loops and holes).
     ///   - lane: clearance a hook keeps from the next line end, the centre distance of fused lines.
     ///   - maxConnect: longest stretch of contour a joint may follow.
     ///   - hook: length of the hook on an unpaired end.
-    static func anchor(_ lines: [[Vec2]], contours: [Polygon], lane: Double, maxConnect: Double, hook: Double,
-                       tolerance: Double = 0.05) -> [[Vec2]] {
+    ///
+    /// A short line that only cuts off a sliver of the area thinner than a fused line (it clips a
+    /// corner, or just grazes the boundary) is left out: it would lie against the wall along its
+    /// whole length, and anchoring it would spend more plastic on its two hooks than on the line.
+    static func anchor(_ source: [[Vec2]], contours: [Polygon], lane: Double, maxConnect: Double, hook: Double,
+                       tolerance: Double = 0.05, avoidOwnLine: Bool = true) -> [[Vec2]] {
+        var lines = source
         let n = lines.count
         guard n > 0, !contours.isEmpty else { return lines }
         let index = ContourIndex(contours: contours)
@@ -532,6 +684,39 @@ enum Fill {
             let first = lines[i][0], last = lines[i][lines[i].count - 1]
             if dist2(first, last) < 1e-10 { continue }      // closed loop: nothing to join
             let loc0 = index.locate(first, tolerance: tolerance), loc1 = index.locate(last, tolerance: tolerance)
+            if lane > 0, let a = loc0, let b = loc1, a.contour == b.contour {
+                // The shorter way round the contour between the two ends, and how far it strays from the line.
+                let total = index.total(a.contour)
+                var span = (b.t - a.t).truncatingRemainder(dividingBy: total)
+                if span < 0 { span += total }
+                let forward = span <= total / 2
+                let arcLength = forward ? span : total - span
+                let pts = lines[i]
+                let length = openLength(pts)
+                // Only short lines: a long one that follows the wall is part of the pattern.
+                if length < 4 * lane, arcLength < 2 * length + 4 * lane {
+                    let arc = forward ? index.arc(a.contour, from: a.t, to: b.t) : index.arc(a.contour, from: b.t, to: a.t)
+                    // Both ways: the wall's corners from the line, and the line's bends from the wall.
+                    func strays(_ from: [Vec2], _ to: [Vec2]) -> Bool {
+                        for q in from {
+                            var nearest = Double.infinity
+                            for k in 1..<to.count {
+                                let p0 = to[k - 1], d = to[k] - p0
+                                let len2 = dot2(d, d)
+                                let f = len2 < 1e-18 ? 0 : Swift.max(0, Swift.min(1, dot2(q - p0, d) / len2))
+                                nearest = Swift.min(nearest, dist(q, p0 + d * f))
+                                if nearest < lane { break }
+                            }
+                            if nearest >= lane { return true }
+                        }
+                        return false
+                    }
+                    if arc.count >= 2, !strays(arc, pts), !strays(pts, arc) {
+                        lines[i] = []
+                        continue
+                    }
+                }
+            }
             for (e, loc) in [loc0, loc1].enumerated() {
                 guard let loc else { continue }
                 endContour[2 * i + e] = Int32(loc.contour)
@@ -540,6 +725,68 @@ enum Fill {
             }
         }
 
+        // How far an anchor may run from each end before it lies on the end's own line: forward and
+        // backward along the contour. Infinite where the line leaves the wall steeply enough.
+        let clip = 1.7 * lane, near = 0.8 * lane
+        var freeForward = [Double](repeating: .infinity, count: 2 * n)
+        var freeBackward = [Double](repeating: .infinity, count: 2 * n)
+        if lane > 0, avoidOwnLine {
+            var stretch: [Vec2] = []
+            for end in 0..<(2 * n) where endContour[end] >= 0 {
+                // The line from `clip` to `clip + 3·near` away from this end.
+                let pts = lines[end / 2], count = pts.count
+                @inline(__always) func at(_ k: Int) -> Vec2 { end % 2 == 0 ? pts[k] : pts[count - 1 - k] }
+                stretch.removeAll(keepingCapacity: true)
+                var walked = 0.0
+                for k in 1..<count {
+                    let a = at(k - 1), b = at(k)
+                    let len = dist(a, b)
+                    if len < 1e-9 { continue }
+                    let from = Swift.max(clip, walked), to = Swift.min(clip + 3 * near, walked + len)
+                    if to > from {
+                        if stretch.isEmpty { stretch.append(a + (b - a) * ((from - walked) / len)) }
+                        stretch.append(a + (b - a) * ((to - walked) / len))
+                    }
+                    walked += len
+                    if walked >= clip + 3 * near { break }
+                }
+                guard stretch.count >= 2 else { continue }
+                let c = Int(endContour[end]), t = endT[end]
+                // Cheap way out: the stretch is clear of the wall as it runs past this end.
+                let p0 = index.point(c, t - 0.1), p1 = index.point(c, t + 0.1)
+                let along = p1 - p0
+                let alongLength = dist(p0, p1)
+                if alongLength > 1e-6 {
+                    var clear = true
+                    for q in stretch where abs((q.x - p0.x) * along.y - (q.y - p0.y) * along.x) / alongLength < near + 0.15 {
+                        clear = false
+                        break
+                    }
+                    if clear { continue }
+                }
+                func touches(_ q: Vec2) -> Bool {
+                    for k in 1..<stretch.count {
+                        let a = stretch[k - 1], ab = stretch[k] - a
+                        let len2 = dot2(ab, ab)
+                        let f = len2 < 1e-18 ? 0 : Swift.max(0, Swift.min(1, dot2(q - a, ab) / len2))
+                        if dist(q, a + ab * f) < near { return true }
+                    }
+                    return false
+                }
+                let step = near / 4
+                let reach = Swift.min(clip + 4 * near, index.total(c) / 2)
+                var s = 0.0
+                while s <= reach {
+                    if freeForward[end] == .infinity, touches(index.point(c, t + s)) { freeForward[end] = s }
+                    if freeBackward[end] == .infinity, touches(index.point(c, t - s)) { freeBackward[end] = s }
+                    s += step
+                }
+            }
+        }
+
+        // A joint no longer than the two hooks that would take its place is made all the same: it
+        // costs no more plastic and saves a travel move.
+        let blockedLimit = 2 * hook
         struct Gap {
             var length: Double
             var a: Int32, b: Int32      // the contour runs forward from end a to end b
@@ -558,10 +805,17 @@ enum Fill {
                 let a = list[k], b = list[(k + 1) % m]
                 var len = endT[Int(b)] - endT[Int(a)]
                 if k == m - 1 { len += total }
+                // No joint along a stretch that one of its two lines runs beside.
+                if len > blockedLimit, freeForward[Int(a)] < len || freeBackward[Int(b)] < len { continue }
                 if len <= maxConnect { gaps.append(Gap(length: len, a: a, b: b)) }
             }
         }
-        gaps.sort { x, y in x.length != y.length ? x.length < y.length : x.a < y.a }
+        // Shortest first. Lengths are compared in whole microns so that gaps that are equal by
+        // construction stay in a fixed order wherever the part sits on the bed.
+        gaps.sort { x, y in
+            let lx = (x.length * 1000).rounded(), ly = (y.length * 1000).rounded()
+            return lx != ly ? lx < ly : x.a < y.a
+        }
 
         var parent = [Int32](repeating: 0, count: n)
         for i in 0..<n { parent[i] = Int32(i) }
@@ -610,6 +864,8 @@ enum Fill {
                 availF = partner[nextEnd] < 0 ? (gapF - lane) / 2 : gapF - lane
                 availB = partner[prevEnd] < 0 ? (gapB - lane) / 2 : gapB - lane
             }
+            availF = Swift.min(availF, freeForward[end])
+            availB = Swift.min(availB, freeBackward[end])
             var goForward = availF >= availB
             if availF >= hook && availB >= hook {
                 // Room both ways: take the gentler turn out of the line.
@@ -697,8 +953,11 @@ enum Fill {
         return out
     }
 
-    /// Vertical snakes that together draw a hexagonal grid aligned to global coordinates.
-    static func honeycomb(bounds: CGRect, side a: Double, lineWidth w: Double) -> [[Vec2]] {
+    /// Vertical snakes that together draw a hexagonal grid. Cell walls run along x = j·(side·√3/2);
+    /// a snake follows one wall up, crosses to the next, follows that, and crosses back. Two snakes
+    /// share every vertical wall and lie `gap` apart there, so those walls are two lines thick and
+    /// the slanted ones a single line. Even walls carry their vertical stretches at y = 3·side·m … + side.
+    static func honeycomb(bounds: CGRect, side a: Double, gap: Double) -> [[Vec2]] {
         guard a > 0.2, bounds.width > 0, bounds.height > 0 else { return [] }
         let colStep = a * 0.8660254
         let j0 = Int((Double(bounds.minX) / colStep).rounded(.down)) - 1
@@ -706,19 +965,23 @@ enum Fill {
         let m0 = Int((Double(bounds.minY) / (3 * a)).rounded(.down)) - 1
         let m1 = Int((Double(bounds.maxY) / (3 * a)).rounded(.up)) + 1
         guard j1 - j0 < 5000, m1 - m0 < 5000 else { return [] }
+        // Each snake keeps half the gap from the wall it follows. Its corners stay on the slanted
+        // walls, which makes the vertical stretches that much longer at both ends.
+        let xo = Swift.min(gap * 0.5, colStep * 0.25)
+        let yo = xo / 1.7320508
         var out: [[Vec2]] = []
         for j in j0..<j1 {
-            // Snake between column j and j+1; even columns have their vertical edges at phase 0.
+            // Snake between wall j and wall j + 1.
             let even = (j % 2 + 2) % 2 == 0
-            let xl = Double(j) * colStep + w * 0.5, xr = Double(j + 1) * colStep - w * 0.5
+            let xl = Double(j) * colStep + xo, xr = Double(j + 1) * colStep - xo
             let xA = even ? xl : xr, xB = even ? xr : xl
             var pts: [Vec2] = []
             for m in m0...m1 {
                 let y = Double(m) * 3 * a
-                pts.append(Vec2(xA, y))
-                pts.append(Vec2(xA, y + a))
-                pts.append(Vec2(xB, y + 1.5 * a))
-                pts.append(Vec2(xB, y + 2.5 * a))
+                pts.append(Vec2(xA, y - yo))
+                pts.append(Vec2(xA, y + a + yo))
+                pts.append(Vec2(xB, y + 1.5 * a - yo))
+                pts.append(Vec2(xB, y + 2.5 * a + yo))
             }
             if (j - j0) % 2 == 1 { pts.reverse() }
             out.append(pts)

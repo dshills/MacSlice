@@ -117,15 +117,25 @@ private struct Retraction {
     static let bowden = Retraction(length: 5, speed: 45, zHop: 0.2, minTravel: 2)
 }
 
+/// Firmware limits the time estimate plans against, as the vendor's slicer profile gives them
+/// (normal mode; sources are listed above `buildPrinters`). `jerk` is the smaller of the X and Y
+/// figures; `z` and `e` are (max speed mm/s, max acceleration mm/s²) of the Z axis and the extruder.
+private struct Machine {
+    var jerk: Double
+    var zJerk: Double
+    var eJerk: Double
+    var z: (speed: Double, accel: Double)
+    var e: (speed: Double, accel: Double)
+    var retractAccel: Double
+}
+
 private func makePrinter(id: String, name: String, vendor: String,
                          size: (Double, Double, Double),
                          flavor: GCodeFlavor, motion: Motion,
-                         limits: Limits, retraction: Retraction = .direct,
+                         limits: Limits, machine: Machine, retraction: Retraction = .direct,
                          levelling: [String] = [],
                          originAtCenter: Bool = false,
                          startGCode: String? = nil, endGCode: String? = nil,
-                         jerk: Double? = nil,
-                         zLimits: (speed: Double, accel: Double)? = nil, retractAccel: Double? = nil,
                          notes: String = "") -> PrinterProfile {
     var p = PrinterProfile(id: id, name: name, vendor: vendor)
     p.bedWidth = size.0
@@ -139,13 +149,16 @@ private func makePrinter(id: String, name: String, vendor: String,
     p.maxPrintSpeed = limits.print
     p.maxTravelSpeed = limits.travel
     p.maxAcceleration = limits.accel
-    // Classic-jerk corner allowance for the time estimate (Marlin and RepRapFirmware machines; a Klipper
-    // machine is planned with its square corner velocity instead). Without a vendor value this is a guess.
-    p.jerk = jerk ?? (limits.accel >= 8000 ? 12 : 9)
-    p.maxZSpeed = motion == .bedSlinger ? 12 : 20
-    p.maxZAcceleration = 500
-    p.maxRetractAcceleration = retractAccel ?? 5000
-    if let zLimits { p.maxZSpeed = zLimits.speed; p.maxZAcceleration = zLimits.accel }
+    // Used by the time estimate only. A Klipper machine corners by its square corner velocity, not by
+    // jerk, and reads its Z and extruder limits from printer.cfg; the vendor's figures stand in for those.
+    p.jerk = machine.jerk
+    p.zJerk = machine.zJerk
+    p.eJerk = machine.eJerk
+    p.maxZSpeed = machine.z.speed
+    p.maxZAcceleration = machine.z.accel
+    p.maxExtruderSpeed = machine.e.speed
+    p.maxExtruderAcceleration = machine.e.accel
+    p.maxRetractAcceleration = machine.retractAccel
     p.retractLength = retraction.length
     p.retractSpeed = retraction.speed
     p.deretractSpeed = retraction.speed
@@ -212,6 +225,42 @@ M84 ; disable motors
 
 // MARK: - Library
 
+// Where the `machine:` limits (and the speed / acceleration caps they bound) come from. Read 2026-12-09.
+//
+// Prusa: PrusaSlicer's bundled vendor profile, PrusaSlicer.app/Contents/Resources/profiles/PrusaResearch.ini
+// (config_version 2.4.14), keys machine_max_feedrate_*, machine_max_acceleration_*, machine_max_jerk_*:
+//   MK3S    [printer:Original Prusa i3 MK3]                      MK4S   [printer:Original Prusa MK4 Input Shaper 0.4 nozzle]
+//   MINI+   [printer:Original Prusa MINI & MINI+]                XL     [printer:*commonXL*] and [printer:*commonXLIS*]
+//   CORE One [printer:Prusa CORE One HF0.4 nozzle]
+// Sovol SV06: [printer:SV06] in the Sovol.ini bundled with PrusaSlicer (config_version 2.1.0). OrcaSlicer's
+//   SV06 profile is far slower (X/Y 80 mm/s and 500 mm/s², Z 10 mm/s and 100 mm/s², E 30 mm/s) and is not used.
+//
+// Everyone else: OrcaSlicer's machine profiles, main branch, first (normal mode) value of machine_max_speed_*,
+// machine_max_acceleration_*, machine_max_jerk_*, following "inherits". Base URL
+// https://raw.githubusercontent.com/SoftFever/OrcaSlicer/main/resources/profiles/
+//   Bambu Lab   BBL/machine/Bambu%20Lab%20A1%200.4%20nozzle.json, Bambu%20Lab%20A1%20mini%200.4%20nozzle.json,
+//               Bambu%20Lab%20P1S%200.4%20nozzle.json, Bambu%20Lab%20X1%20Carbon%200.4%20nozzle.json,
+//               parent BBL/machine/fdm_bbl_3dp_001_common.json
+//   Creality    Creality/machine/Creality%20Ender-3%20V3%20SE%200.4%20nozzle.json, Creality%20Ender-3%20V3%20KE%200.4%20nozzle.json,
+//               Creality%20K1%20(0.4%20nozzle).json, Creality%20K1%20Max%20(0.4%20nozzle).json,
+//               Creality%20Ender-3%200.4%20nozzle.json, parent Creality/machine/fdm_creality_common.json
+//   Voron       Voron/machine/fdm_klipper_common.json, the parent of Voron%202.4%20350%200.4%20nozzle.json,
+//               Voron%20Trident%20300%200.4%20nozzle.json and Voron%200.1%200.4%20nozzle.json (there is no 0.2
+//               profile), none of which sets a limit of its own. A Voron's real limits are its builder's.
+//   Elegoo      Elegoo/machine/EN4SERIES/Elegoo%20Neptune%204%20Pro%200.4%20nozzle.json (parent
+//               EN4SERIES/Elegoo%20Neptune%204%200.4%20nozzle.json), Elegoo/machine/ECC/Elegoo%20Centauri%20Carbon%200.4%20nozzle.json,
+//               parent Elegoo/machine/fdm_elegoo_3dp_001_common.json
+//   Anycubic    Anycubic/machine/Anycubic%20Kobra%202%200.4%20nozzle.json (jerk X 15, Y 10; speed X 300, Y 250),
+//               Anycubic/machine/Anycubic%20Kobra%203%200.4%20nozzle.json
+//   Sovol SV08  Sovol/machine/Sovol%20SV08%200.4%20nozzle.json
+//   Qidi        Qidi/machine/Qidi%20X-Plus%204%200.4%20nozzle.json, parent Qidi/machine/fdm_machine_common.json
+//   FlashForge  Flashforge/machine/fdm_adventurer5m_common.json (parent of Flashforge%20Adventurer%205M%200.4%20Nozzle.json)
+//   Generic     Custom/machine/fdm_machine_common.json (MyMarlin) and Custom/machine/fdm_klipper_common.json (MyKlipper).
+//               There is no generic delta profile: its values are unverified.
+//
+// The speed and acceleration caps (`limits:`) are MacSlice's own and are kept at or below the vendor's
+// X/Y machine limits; they are not the vendor's figures.
+
 extension ProfileLibrary {
     static func buildPrinters() -> [PrinterProfile] {
         [
@@ -219,21 +268,25 @@ extension ProfileLibrary {
             makePrinter(id: "bambu-a1", name: "Bambu Lab A1", vendor: "Bambu Lab",
                         size: (256, 256, 256), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 500, travel: 500, accel: 10000),
+                        machine: Machine(jerk: 9, zJerk: 3, eJerk: 3, z: (30, 1500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4),
                         levelling: marlinProbe, notes: bambuNote),
             makePrinter(id: "bambu-a1-mini", name: "Bambu Lab A1 mini", vendor: "Bambu Lab",
                         size: (180, 180, 180), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 500, travel: 500, accel: 10000),
+                        machine: Machine(jerk: 9, zJerk: 5, eJerk: 3, z: (30, 1500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4),
                         levelling: marlinProbe, notes: bambuNote),
             makePrinter(id: "bambu-p1s", name: "Bambu Lab P1S", vendor: "Bambu Lab",
                         size: (256, 256, 256), flavor: .marlin, motion: .coreXY,
                         limits: Limits(print: 500, travel: 500, accel: 20000),
+                        machine: Machine(jerk: 9, zJerk: 3, eJerk: 2.5, z: (20, 500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4),
                         levelling: marlinProbe, notes: bambuNote),
             makePrinter(id: "bambu-x1c", name: "Bambu Lab X1 Carbon", vendor: "Bambu Lab",
                         size: (256, 256, 256), flavor: .marlin, motion: .coreXY,
                         limits: Limits(print: 500, travel: 500, accel: 20000),
+                        machine: Machine(jerk: 9, zJerk: 3, eJerk: 2.5, z: (20, 500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4),
                         levelling: marlinProbe, notes: bambuNote),
 
@@ -241,64 +294,69 @@ extension ProfileLibrary {
             makePrinter(id: "prusa-mk3s", name: "Original Prusa i3 MK3S / MK3S+", vendor: "Prusa",
                         size: (250, 210, 210), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 200, travel: 200, accel: 1000),
+                        machine: Machine(jerk: 8, zJerk: 0.4, eJerk: 4.5, z: (12, 200), e: (120, 5000), retractAccel: 1250),
                         retraction: Retraction(length: 0.8, speed: 35, zHop: 0.4, minTravel: 1),
                         startGCode: mk3sStartGCode, endGCode: mk3sEndGCode,
-                        jerk: 8, zLimits: (12, 200), retractAccel: 1250,
                         notes: "Limits, retraction and start/end G-code come from Prusa's own PrusaSlicer profile "
                             + "(normal mode). Pair it with a Prusament filament and an @MK3S process preset."),
             makePrinter(id: "prusa-mk4s", name: "Original Prusa MK4S", vendor: "Prusa",
                         size: (250, 210, 220), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 300, travel: 300, accel: 4000),
+                        machine: Machine(jerk: 8, zJerk: 2, eJerk: 10, z: (40, 200), e: (100, 2500), retractAccel: 2500),
                         retraction: Retraction(length: 0.7, speed: 35, zHop: 0.2),
                         levelling: marlinProbe,
-                        jerk: 8, zLimits: (40, 200), retractAccel: 2500,   // Prusa's MK4S machine limits
                         notes: "Input-shaper firmware. Generic start sequence; Prusa's own profile probes only the print area."),
             makePrinter(id: "prusa-mini", name: "Original Prusa MINI+", vendor: "Prusa",
                         size: (180, 180, 180), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 180, travel: 180, accel: 2500),   // Prusa's MINI machine limits
+                        machine: Machine(jerk: 8, zJerk: 2, eJerk: 10, z: (12, 400), e: (80, 5000), retractAccel: 1250),
                         retraction: Retraction(length: 3.2, speed: 70, zHop: 0.2),
                         levelling: marlinProbe,
-                        jerk: 8, zLimits: (12, 400), retractAccel: 1250,
                         notes: "Short bowden extruder: retraction is longer than on direct-drive machines."),
             makePrinter(id: "prusa-core-one", name: "Prusa CORE One", vendor: "Prusa",
                         size: (250, 220, 270), flavor: .marlin, motion: .coreXY,
-                        limits: Limits(print: 300, travel: 350, accel: 8000),   // travel: Prusa's CORE One axis limit
+                        limits: Limits(print: 300, travel: 350, accel: 7000),   // Prusa's CORE One travel speed and acceleration limits
+                        machine: Machine(jerk: 10, zJerk: 2, eJerk: 10, z: (12, 400), e: (100, 5000), retractAccel: 2500),
                         retraction: Retraction(length: 0.7, speed: 35, zHop: 0.2),
                         levelling: marlinProbe,
-                        jerk: 10, zLimits: (12, 400), retractAccel: 2500,
                         notes: "Enclosed CoreXY."),
             makePrinter(id: "prusa-xl", name: "Original Prusa XL (single tool)", vendor: "Prusa",
                         size: (360, 360, 360), flavor: .marlin, motion: .coreXY,
                         limits: Limits(print: 300, travel: 400, accel: 5000),
+                        machine: Machine(jerk: 8, zJerk: 2, eJerk: 10, z: (12, 200), e: (100, 2500), retractAccel: 1200),
                         retraction: Retraction(length: 0.8, speed: 35, zHop: 0.2),
                         levelling: marlinProbe,
-                        jerk: 8, zLimits: (12, 200), retractAccel: 1200,
                         notes: "Single-tool configuration only; tool changing is not supported."),
 
             // Creality
             makePrinter(id: "creality-ender3-v3-se", name: "Creality Ender-3 V3 SE", vendor: "Creality",
                         size: (220, 220, 250), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 250, travel: 250, accel: 2500),
+                        machine: Machine(jerk: 10, zJerk: 0.4, eJerk: 5, z: (5, 500), e: (40, 5000), retractAccel: 500),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
                         levelling: marlinProbe, notes: "Direct-drive Sprite extruder with CR Touch levelling."),
             makePrinter(id: "creality-ender3-v3-ke", name: "Creality Ender-3 V3 KE", vendor: "Creality",
                         size: (220, 220, 240), flavor: .klipper, motion: .bedSlinger,
                         limits: Limits(print: 500, travel: 500, accel: 8000),
+                        machine: Machine(jerk: 7, zJerk: 0.4, eJerk: 5, z: (30, 300), e: (40, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
                         levelling: klipperMesh, notes: "Klipper-based Creality OS."),
             makePrinter(id: "creality-k1", name: "Creality K1", vendor: "Creality",
                         size: (220, 220, 250), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 600, travel: 600, accel: 20000),
+                        machine: Machine(jerk: 20, zJerk: 5, eJerk: 10, z: (20, 300), e: (100, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
                         levelling: klipperMesh, notes: "Enclosed CoreXY running Klipper-based Creality OS."),
             makePrinter(id: "creality-k1-max", name: "Creality K1 Max", vendor: "Creality",
                         size: (300, 300, 300), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 600, travel: 600, accel: 20000),
+                        machine: Machine(jerk: 20, zJerk: 5, eJerk: 10, z: (20, 300), e: (100, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
                         levelling: klipperMesh, notes: "Enclosed CoreXY running Klipper-based Creality OS."),
             makePrinter(id: "creality-ender3", name: "Creality Ender-3 (classic)", vendor: "Creality",
                         size: (220, 220, 250), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 120, travel: 150, accel: 500),
+                        machine: Machine(jerk: 8, zJerk: 0.4, eJerk: 5, z: (10, 100), e: (60, 5000), retractAccel: 1000),
                         retraction: .bowden, levelling: marlinSavedMesh,
                         notes: "Stock bowden Ender-3 / Ender-3 Pro / V2. Manual bed levelling; speeds are limited to what the stock machine handles well."),
 
@@ -306,17 +364,20 @@ extension ProfileLibrary {
             makePrinter(id: "voron-24-350", name: "Voron 2.4 350", vendor: "Voron",
                         size: (350, 350, 325), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 400, travel: 500, accel: 10000),
+                        machine: Machine(jerk: 12, zJerk: 0.2, eJerk: 2.5, z: (12, 500), e: (25, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.5, speed: 35, zHop: 0.2),
                         levelling: klipperQGL,
                         notes: "Usable Z height depends on the toolhead; 325 mm is a safe value for a 350 build. Adjust limits to your tuning."),
             makePrinter(id: "voron-trident-300", name: "Voron Trident 300", vendor: "Voron",
                         size: (300, 300, 250), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 400, travel: 500, accel: 10000),
+                        machine: Machine(jerk: 12, zJerk: 0.2, eJerk: 2.5, z: (12, 500), e: (25, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.5, speed: 35, zHop: 0.2),
                         levelling: klipperZTilt, notes: "Adjust limits to your tuning."),
             makePrinter(id: "voron-v02", name: "Voron V0.2", vendor: "Voron",
                         size: (120, 120, 120), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 400, travel: 500, accel: 15000),
+                        machine: Machine(jerk: 12, zJerk: 0.2, eJerk: 2.5, z: (12, 500), e: (25, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.5, speed: 35, zHop: 0.2),
                         notes: "No bed probe: level the bed manually."),
 
@@ -324,11 +385,13 @@ extension ProfileLibrary {
             makePrinter(id: "elegoo-neptune4-pro", name: "Elegoo Neptune 4 Pro", vendor: "Elegoo",
                         size: (225, 225, 265), flavor: .klipper, motion: .bedSlinger,
                         limits: Limits(print: 500, travel: 500, accel: 8000),
+                        machine: Machine(jerk: 9, zJerk: 3, eJerk: 2.5, z: (20, 300), e: (60, 5000), retractAccel: 10000),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
                         levelling: klipperMesh),
             makePrinter(id: "elegoo-centauri-carbon", name: "Elegoo Centauri Carbon", vendor: "Elegoo",
                         size: (256, 256, 256), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 500, travel: 500, accel: 20000),
+                        machine: Machine(jerk: 9, zJerk: 3, eJerk: 2.5, z: (20, 500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.4),
                         levelling: klipperMesh,
                         notes: "Runs Elegoo's own Klipper-derived firmware; the start sequence is generic."),
@@ -336,12 +399,14 @@ extension ProfileLibrary {
             // Anycubic
             makePrinter(id: "anycubic-kobra2", name: "Anycubic Kobra 2", vendor: "Anycubic",
                         size: (220, 220, 250), flavor: .marlin, motion: .bedSlinger,
-                        limits: Limits(print: 300, travel: 300, accel: 2500),
+                        limits: Limits(print: 250, travel: 250, accel: 2500),   // the Y axis tops out at 250 mm/s
+                        machine: Machine(jerk: 10, zJerk: 2, eJerk: 10, z: (8, 800), e: (80, 5000), retractAccel: 2500),
                         retraction: Retraction(length: 1.0, speed: 40, zHop: 0.2),
                         levelling: marlinProbe),
             makePrinter(id: "anycubic-kobra3", name: "Anycubic Kobra 3", vendor: "Anycubic",
                         size: (250, 250, 260), flavor: .klipper, motion: .bedSlinger,
                         limits: Limits(print: 600, travel: 600, accel: 10000),
+                        machine: Machine(jerk: 20, zJerk: 5, eJerk: 10, z: (10, 5000), e: (80, 20000), retractAccel: 20000),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
                         levelling: klipperMesh,
                         notes: "Runs Anycubic's Klipper-derived Kobra OS; the start sequence is generic and single-colour."),
@@ -350,12 +415,13 @@ extension ProfileLibrary {
             makePrinter(id: "sovol-sv06", name: "Sovol SV06", vendor: "Sovol",
                         size: (220, 220, 250), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 200, travel: 200, accel: 1000),   // Sovol's SV06 machine limits
+                        machine: Machine(jerk: 8, zJerk: 0.4, eJerk: 4.5, z: (12, 200), e: (120, 5000), retractAccel: 1250),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
-                        levelling: marlinProbe,
-                        jerk: 8, zLimits: (12, 200), retractAccel: 1250),
+                        levelling: marlinProbe),
             makePrinter(id: "sovol-sv08", name: "Sovol SV08", vendor: "Sovol",
                         size: (350, 350, 345), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 700, travel: 700, accel: 20000),
+                        machine: Machine(jerk: 20, zJerk: 0.5, eJerk: 5, z: (20, 500), e: (50, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.5, speed: 40, zHop: 0.2),
                         levelling: klipperQGL, notes: "Voron 2.4-derived CoreXY running mainline Klipper."),
 
@@ -363,6 +429,7 @@ extension ProfileLibrary {
             makePrinter(id: "qidi-x-plus-4", name: "Qidi X-Plus 4", vendor: "Qidi",
                         size: (305, 305, 280), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 600, travel: 600, accel: 20000),
+                        machine: Machine(jerk: 9, zJerk: 4, eJerk: 4, z: (20, 500), e: (30, 5000), retractAccel: 20000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.2),
                         levelling: klipperMesh, notes: "Enclosed, actively heated chamber (not controlled by this profile)."),
 
@@ -370,6 +437,7 @@ extension ProfileLibrary {
             makePrinter(id: "flashforge-adventurer-5m", name: "FlashForge Adventurer 5M", vendor: "FlashForge",
                         size: (220, 220, 220), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 600, travel: 600, accel: 20000),
+                        machine: Machine(jerk: 9, zJerk: 3, eJerk: 2.5, z: (20, 500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 35, zHop: 0.4),
                         originAtCenter: true,
                         notes: "G-code origin is the bed centre. Runs FlashForge's Klipper-derived firmware; the start sequence is generic and does not probe the bed."),
@@ -378,17 +446,20 @@ extension ProfileLibrary {
             makePrinter(id: "generic-marlin-220", name: "Generic Marlin 220×220×250", vendor: "Generic",
                         size: (220, 220, 250), flavor: .marlin, motion: .bedSlinger,
                         limits: Limits(print: 150, travel: 200, accel: 1500),
+                        machine: Machine(jerk: 8, zJerk: 0.4, eJerk: 5, z: (10, 500), e: (60, 5000), retractAccel: 1000),
                         retraction: Retraction(length: 1.0, speed: 40, zHop: 0.2),
                         levelling: marlinSavedMesh,
                         notes: "Conservative defaults for any Marlin bed-slinger. Set retraction to 4–6 mm for a bowden extruder."),
             makePrinter(id: "generic-klipper-235", name: "Generic Klipper 235×235×250", vendor: "Generic",
                         size: (235, 235, 250), flavor: .klipper, motion: .bedSlinger,
                         limits: Limits(print: 300, travel: 350, accel: 5000),
+                        machine: Machine(jerk: 9, zJerk: 0.2, eJerk: 2.5, z: (12, 500), e: (25, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
                         notes: "Plain G-code start sequence that needs no macros. Add BED_MESH_CALIBRATE after homing if you have a probe."),
             makePrinter(id: "generic-delta-220", name: "Generic Delta Ø220×250", vendor: "Generic",
                         size: (220, 220, 250), flavor: .marlin, motion: .delta,
                         limits: Limits(print: 200, travel: 300, accel: 3000),
+                        machine: Machine(jerk: 9, zJerk: 0.4, eJerk: 4.5, z: (20, 500), e: (120, 5000), retractAccel: 5000),   // no vendor profile: unverified
                         retraction: Retraction(length: 4, speed: 50, zHop: 0.2, minTravel: 2),
                         notes: "Circular bed with the G-code origin at its centre. Bowden retraction by default."),
         ]

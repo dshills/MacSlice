@@ -241,7 +241,9 @@ enum Describe {
             "min": [JSON.round(s.printMin.x, 2), JSON.round(s.printMin.y, 2)],
             "max": [JSON.round(s.printMax.x, 2), JSON.round(s.printMax.y, 2)],
         ]
-        let total = max(s.totalTime, 1e-9)
+        // Start and end G-code belong to no feature; shares are of the time spent printing layers.
+        out["start_end_gcode_seconds"] = JSON.round(s.startGCodeTime + s.endGCodeTime, 0)
+        let total = max(s.layerTime, 1e-9)
         out["per_feature"] = s.perFeature
             .sorted { $0.value.time > $1.value.time }
             .map { feature, fs -> [String: Any] in

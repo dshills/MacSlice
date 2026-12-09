@@ -84,7 +84,7 @@ private struct LegendCard: View {
     }
 
     private var featureList: some View {
-        let total = max(result.stats.totalTime, 0.001)
+        let total = max(result.stats.layerTime, 0.001)
         return VStack(alignment: .leading, spacing: 3) {
             ForEach(presentFeatures, id: \.self) { feature in
                 let stats = result.stats.perFeature[feature] ?? FeatureStats()
@@ -103,7 +103,7 @@ private struct LegendCard: View {
     }
 
     private var travelToggles: some View {
-        let total = max(result.stats.totalTime, 0.001)
+        let total = max(result.stats.layerTime, 0.001)
         let travel = result.stats.perFeature[.travel] ?? FeatureStats()
         return VStack(alignment: .leading, spacing: 3) {
             FeatureRow(title: FeatureType.travel.displayName,

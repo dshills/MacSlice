@@ -876,14 +876,17 @@ struct ToolPlanner {
         var blocks = [MotionBlock]()
         blocks.reserveCapacity(n)
         var prev = start
+        // A retraction sets no acceleration of its own: the firmware still has the one of the move before
+        // it (Klipper's planner reads it for extruder-only moves too).
+        var accel = Float(cfg.acceleration(.travel, layer: layer))
         for m in moves {
             let p = Vec3(m.x, m.y, m.z)
             let d = p - prev
             prev = p
             // Travel carries no filament; a retraction is the extruder moving on its own.
             let e: Float = m.feature == .travel ? 0 : m.e
-            blocks.append(MotionBlock(delta: SIMD4(d.x, d.y, d.z, e), feed: m.feedrate,
-                                      accel: Float(cfg.acceleration(m.feature, layer: layer))))
+            if m.feature != .retract && m.feature != .unretract { accel = Float(cfg.acceleration(m.feature, layer: layer)) }
+            blocks.append(MotionBlock(delta: SIMD4(d.x, d.y, d.z, e), feed: m.feedrate, accel: accel))
         }
         var durations = [Float]()
         let total = MotionPlanner.plan(blocks, limits: limits, durations: &durations)
@@ -951,6 +954,11 @@ struct ToolPlanner {
             st.printMin = lo
             st.printMax = hi
         }
+        // The printer's start and end G-code move the head too (purge line, lift, park): time them as written.
+        let custom = GCodeEmitter.customGCodeTime(layers: layers, stats: st, cfg: cfg)
+        st.startGCodeTime = custom.start
+        st.endGCodeTime = custom.end
+        st.totalTime += custom.start + custom.end
         return st
     }
 }

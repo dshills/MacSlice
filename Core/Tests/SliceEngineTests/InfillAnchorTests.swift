@@ -184,8 +184,10 @@ final class InfillAnchorTests: XCTestCase {
             var slo = lo, shi = hi
             var prev = SIMD2<Double>(Double(layer.start.x), Double(layer.start.y))
             var open = false, count = 0
+            var ledge = false
             for mv in layer.moves {
                 let p = SIMD2<Double>(Double(mv.x), Double(mv.y))
+                if mv.feature == .solidInfill { ledge = true }
                 if mv.feature == .outerWall {
                     lo = simd_min(lo, p)
                     hi = simd_max(hi, p)
@@ -209,9 +211,11 @@ final class InfillAnchorTests: XCTestCase {
             XCTAssertLessThan(shi.x, hi.x - 0.6)
             XCTAssertLessThan(shi.y, hi.y - 0.6)
             XCTAssertLessThan(shi.x - slo.x, hi.x - lo.x - 1.2)
-            // …and reaches the walls on every side.
-            XCTAssertLessThan(slo.x, lo.x + 1.0)
-            XCTAssertGreaterThan(shi.x, hi.x - 1.0)
+            // …and reaches the walls on every side. (The layer under the first solid layer has a solid
+            // line along the wall, the ledge for the bridge infill above; its infill starts behind that.)
+            let reach = ledge ? 1.45 : 1.0
+            XCTAssertLessThan(slo.x, lo.x + reach)
+            XCTAssertGreaterThan(shi.x, hi.x - reach)
         }
         XCTAssertGreaterThan(layers, 10)
         XCTAssertLessThanOrEqual(Double(paths) / Double(layers), 2.0, "sparse infill is in \(paths) paths over \(layers) layers")
@@ -267,7 +271,7 @@ final class InfillAnchorTests: XCTestCase {
                 let r = try SliceEngine.slice(objects: m.objects, settings: m.settings)
                 let ratio = r.stats.filamentVolume / (40 * width * 5)
                 report += String(format: "  %.1f mm at %2.0f°: %.3f\n", width, degrees, ratio)
-                XCTAssertEqual(ratio, 1, accuracy: degrees == 0 ? 0.03 : 0.06, "strip \(width) mm wide at \(degrees)°")
+                XCTAssertEqual(ratio, 1, accuracy: 0.03, "strip \(width) mm wide at \(degrees)°")
             }
         }
         print("solid strip volume (printed / solid):\n" + report)

@@ -117,10 +117,19 @@ enum SupportGenerator {
 // MARK: - Path generation
 
 enum PathBuilder {
+    /// Gap left between the threads of bridge infill, in mm, on top of the nozzle width.
+    static let bridgeInfillGap = 0.05
+
     /// Walls and fills of one part on one layer, grouped by island.
-    /// - Parameter belowPolys: outline of everything printed on the layer below (all parts), for bridge detection.
+    /// - Parameters:
+    ///   - belowPolys: outline of everything printed on the layer below (all parts), for bridge detection.
+    ///   - surfacesBelow: this part's fill areas on the layer below; their sparse infill decides which
+    ///     way bridge infill runs.
+    ///   - footprints: where the models of this part stand. Sparse infill is laid out from the centre
+    ///     of the model it fills; without footprints it is laid out from the bed origin.
     static func islands(layer i: Int, zs: [LayerPlanner.LayerZ], geom g: LayerGeom, belowPolys: [Polygon],
-                        surfaces s: LayerSurfaces, cfg: Cfg) -> [IslandPlan] {
+                        surfaces s: LayerSurfaces, surfacesBelow: LayerSurfaces? = nil, cfg: Cfg,
+                        footprints: [Footprint] = []) -> [IslandPlan] {
         let h = zs[i].height
         let p = cfg.p
         let spiralLayer = p.spiralVase && i >= p.bottomLayers
@@ -178,18 +187,31 @@ enum PathBuilder {
         }
         if spiralLayer { return out }
 
-        func add(_ lines: [[Vec2]], closed: Bool = false, feature: FeatureType, width: Double, ePerMM: Double, ordered: Bool) {
-            guard !lines.isEmpty else { return }
-            let v = cfg.speed(feature, layer: i, width: width, height: h)
+        /// One batch of lines sharing a width and a flow.
+        struct Run {
+            var lines: [[Vec2]]
+            var width: Double
+            var ePerMM: Double
+        }
+        /// Adds the runs as one group per island, so the planner orders them together.
+        func addRuns(_ runs: [Run], closed: Bool = false, feature: FeatureType, ordered: Bool) {
             var buckets = [[ExtPath]](repeating: [], count: islands.count)
-            for l in lines where l.count >= 2 {
-                let probe = closed ? l[0] : (l[0] + l[1]) * 0.5
-                buckets[islands.count == 1 ? 0 : islandIndex(probe)].append(
-                    ExtPath(pts: l, closed: closed, feature: feature, width: width, height: h, ePerMM: ePerMM, speed: v))
+            for run in runs {
+                let v = cfg.speed(feature, layer: i, width: run.width, height: h)
+                for l in run.lines where l.count >= 2 {
+                    let probe = closed ? l[0] : (l[0] + l[1]) * 0.5
+                    buckets[islands.count == 1 ? 0 : islandIndex(probe)].append(
+                        ExtPath(pts: l, closed: closed, feature: feature, width: run.width, height: h,
+                                ePerMM: run.ePerMM, speed: v))
+                }
             }
             for k in 0..<islands.count where !buckets[k].isEmpty {
                 out[k].groups.append(PathGroup(paths: buckets[k], ordered: ordered))
             }
+        }
+        func add(_ lines: [[Vec2]], closed: Bool = false, feature: FeatureType, width: Double, ePerMM: Double, ordered: Bool) {
+            guard !lines.isEmpty else { return }
+            addRuns([Run(lines: lines, width: width, ePerMM: ePerMM)], closed: closed, feature: feature, ordered: ordered)
         }
 
         // Thin walls and gap fill: after the walls, before any infill.
@@ -221,6 +243,90 @@ enum PathBuilder {
         func lanes(_ r: Region, _ spacing: Double, minArea: Double) -> [Polygon] {
             r.offset(-spacing / 2).polygons(minArea: minArea)
         }
+        /// Solid zig-zag fill of `r`, one connected area at a time. Each area gets rows fitted to it
+        /// (`Fill.fitRows`): a whole number of them, at a spacing a little off the nominal one, with the
+        /// line made as much wider or narrower as the rows moved apart, so the volume stays the area's.
+        func solidRuns(_ r: Region, angle: Double, monotonic: Bool = true) -> [Run] {
+            var runs: [Run] = []
+            for area in buildIslands(r.polygons(minArea: 0.05)) {
+                let polys = [area.outer] + area.holes
+                let fit = Fill.fitRows(polys, angle: angle, spacing: solidSpacing)
+                // A row beside an edge it runs along lies exactly half a spacing in, on the lane's own
+                // edge; the lane is drawn a hair wider so that such a row is safely inside it.
+                let lanePolys = Region(polygons: polys).offset(-(fit.spacing / 2 - 0.004)).polygons(minArea: 0.02)
+                let width = solidW + (fit.spacing - solidSpacing)
+                runs.append(Run(lines: Fill.solid(polygons: polys, lanes: lanePolys, angle: angle, spacing: fit.spacing,
+                                                  phase: fit.phase, monotonic: monotonic),
+                                width: width, ePerMM: cfg.ePerMM(width, h)))
+            }
+            return runs
+        }
+        /// Direction for bridge infill over the sparse infill below: the one that crosses the most of
+        /// its lines, so each thread spans the shortest gaps. The layer's own fill direction is kept
+        /// when it does about as well.
+        /// The point the sparse pattern of these polygons is laid out from: the centre of the model
+        /// that covers most of them (see `sparseLines`).
+        func patternOrigin(of polys: [Polygon]) -> Vec2 {
+            guard footprints.count > 1 else { return footprints.first?.centre ?? Vec2(0, 0) }
+            var lo = Vec2(.infinity, .infinity), hi = Vec2(-.infinity, -.infinity)
+            for isl in buildIslands(polys) {
+                lo = Vec2(Swift.min(lo.x, isl.boundsMin.x), Swift.min(lo.y, isl.boundsMin.y))
+                hi = Vec2(Swift.max(hi.x, isl.boundsMax.x), Swift.max(hi.y, isl.boundsMax.y))
+            }
+            let k = Footprint.owner(of: lo, hi, among: footprints) ?? 0
+            return footprints[k].centre
+        }
+        func bridgeInfillAngle(_ bridge: Region) -> Double {
+            guard let below = surfacesBelow, i > 0 else { return solidAngle }
+            var segments: [(dir: Vec2, len: Double)] = []
+            func collect(_ region: Region, density percent: Double, pattern: InfillPattern) {
+                let under = region.intersection(bridge)
+                let polys = under.polygons(minArea: 0.2)
+                guard !polys.isEmpty else { return }
+                let wb = cfg.wallWidths(layer: i - 1).infill
+                let density = Swift.max(1, Swift.min(100, percent)) / 100
+                let unit = pattern == .gyroid ? wb : cfg.spacing(wb, zs[i - 1].height)
+                let lines = Fill.sparse(pattern: pattern, region: under, polygons: polys, edges: EdgeSet(polygons: polys),
+                                        lineSpacing: unit / density, baseAngle: baseAngle, layerIndex: i - 1,
+                                        z: zs[i - 1].top, origin: patternOrigin(of: polys))
+                // Only the lines themselves count, not the joints that follow the edge of the area
+                // (plain line patterns come back linked into zig-zags; the others have no joints).
+                let linked = pattern == .lines || pattern == .grid
+                let interior = EdgeSet(polygons: linked ? under.offset(-0.3).polygons(minArea: 0.1) : [])
+                for l in lines where l.count >= 2 {
+                    for k in 1..<l.count {
+                        let d = l[k] - l[k - 1]
+                        let len = (d.x * d.x + d.y * d.y).squareRoot()
+                        if len > 1e-6, interior.isEmpty || interior.contains((l[k] + l[k - 1]) * 0.5) {
+                            segments.append((d / len, len))
+                        }
+                    }
+                }
+            }
+            collect(below.sparse, density: p.infillDensity, pattern: p.infillPattern)
+            for zone in below.zones where zone.density < 99.9 {
+                collect(zone.region, density: zone.density, pattern: zone.pattern)
+            }
+            guard !segments.isEmpty else { return solidAngle }
+            // Lines crossed per millimetre of thread ∝ Σ length · |sin(angle between)|.
+            func crossings(_ angle: Double) -> Double {
+                let u = Vec2(cos(angle), sin(angle))
+                var sum = 0.0
+                for s in segments { sum += s.len * abs(u.x * s.dir.y - u.y * s.dir.x) }
+                return sum
+            }
+            var best = solidAngle
+            var bestScore = crossings(solidAngle) * 1.05
+            for k in 1..<12 {
+                let a = solidAngle + Double(k) * Double.pi / 12
+                let score = crossings(a)
+                if score > bestScore {
+                    bestScore = score
+                    best = a
+                }
+            }
+            return best
+        }
         let infillLane = cfg.spacing(w.infill, h)
         func sparseLines(_ region: Region, density percent: Double, pattern: InfillPattern) -> [[Vec2]] {
             // Anchors run half a line spacing inside the area, moved out to their own overlap with the
@@ -233,11 +339,40 @@ enum PathBuilder {
             // Density is counted in line spacings (how far apart fused lines sit), the convention other
             // slicers use, so 100 % is exactly solid. The gyroid's period is calibrated on the line width.
             let unit = pattern == .gyroid ? w.infill : infillLane
-            return Fill.sparse(pattern: pattern, region: region, polygons: polys, edges: EdgeSet(polygons: polys),
-                               lineSpacing: unit / density, baseAngle: baseAngle, layerIndex: i, z: zs[i].sliceZ,
-                               anchorWidth: w.infill, lane: infillLane)
+            // 3D patterns take the height of the layer's top, so that every layer of every model cuts
+            // the same solid pattern and the cuts line up from one layer to the next.
+            func fill(_ polys: [Polygon], from origin: Vec2) -> [[Vec2]] {
+                Fill.sparse(pattern: pattern, region: region, polygons: polys, edges: EdgeSet(polygons: polys),
+                            lineSpacing: unit / density, baseAngle: baseAngle, layerIndex: i, z: zs[i].top,
+                            anchorWidth: w.infill, lane: infillLane, origin: origin)
+            }
+            // The pattern belongs to the model it fills. A part usually is one model; where it is
+            // several, each island is filled from the centre of the model it lies in.
+            guard footprints.count > 1 else { return fill(polys, from: footprints.first?.centre ?? Vec2(0, 0)) }
+            var groups = [[Polygon]](repeating: [], count: footprints.count)
+            for island in buildIslands(polys) {
+                let k = Footprint.owner(of: island.boundsMin, island.boundsMax, among: footprints) ?? 0
+                groups[k].append(island.outer)
+                groups[k].append(contentsOf: island.holes)
+            }
+            var out: [[Vec2]] = []
+            for (k, group) in groups.enumerated() where !group.isEmpty {
+                out.append(contentsOf: fill(group, from: footprints[k].centre))
+            }
+            return out
         }
 
+        // The ledge for the bridge infill of the next layer: one line along the inside of the wall.
+        if !s.ledge.isEmpty {
+            let within = EdgeSet(polygons: s.ledge.offset(solidSpacing * 0.25).polygons(minArea: 0.05))
+            var pieces: [[Vec2]] = []
+            for loop in g.inner.offset(-solidSpacing / 2).polygons(minArea: 0.1) {
+                for piece in within.clip(polyline: loop + [loop[0]]) where openLength(piece) > solidSpacing * 2 {
+                    pieces.append(piece)
+                }
+            }
+            add(pieces, feature: .solidInfill, width: solidW, ePerMM: solidE, ordered: false)
+        }
         // Sparse infill first, then solid areas, visible top surface last.
         if !s.sparse.isEmpty {
             add(sparseLines(s.sparse, density: p.infillDensity, pattern: p.infillPattern),
@@ -249,9 +384,16 @@ enum PathBuilder {
                 feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: false)
         }
         if !s.solid.isEmpty {
-            add(Fill.solid(polygons: s.solid.polygons(minArea: 0.05), lanes: lanes(s.solid, solidSpacing, minArea: 0.02),
-                           angle: solidAngle, spacing: solidSpacing, monotonic: false),
-                feature: .solidInfill, width: solidW, ePerMM: solidE, ordered: false)
+            addRuns(solidRuns(s.solid, angle: solidAngle, monotonic: false), feature: .solidInfill, ordered: false)
+        }
+        if !s.bridge.isEmpty {
+            // Solid fill over sparse infill: free-hanging threads, like a bridge over air, laid at the
+            // spacing other slicers use for it (a nozzle width plus a small gap).
+            let bw = cfg.nozzle
+            let spacing = bw + Self.bridgeInfillGap
+            add(Fill.solid(polygons: s.bridge.polygons(minArea: 0.05), lanes: lanes(s.bridge, spacing, minArea: 0.02),
+                           angle: bridgeInfillAngle(s.bridge), spacing: spacing, monotonic: false),
+                feature: .bridge, width: bw, ePerMM: cfg.bridgeEPerMM, ordered: false)
         }
         if !s.bottom.isEmpty {
             let polys = s.bottom.polygons(minArea: 0.05)
@@ -260,9 +402,7 @@ enum PathBuilder {
                     add(Fill.concentric(region: s.bottom, spacing: solidSpacing), closed: true,
                         feature: .bottomSurface, width: solidW, ePerMM: solidE, ordered: true)
                 } else {
-                    add(Fill.solid(polygons: polys, lanes: lanes(s.bottom, solidSpacing, minArea: 0.02),
-                                   angle: solidAngle, spacing: solidSpacing),
-                        feature: .bottomSurface, width: solidW, ePerMM: solidE, ordered: true)
+                    addRuns(solidRuns(s.bottom, angle: solidAngle), feature: .bottomSurface, ordered: true)
                 }
             } else if !polys.isEmpty {
                 let below = EdgeSet(polygons: belowPolys)
@@ -277,9 +417,7 @@ enum PathBuilder {
                 add(Fill.concentric(region: s.top, spacing: solidSpacing), closed: true,
                     feature: .topSurface, width: solidW, ePerMM: solidE, ordered: true)
             } else {
-                add(Fill.solid(polygons: s.top.polygons(minArea: 0.05), lanes: lanes(s.top, solidSpacing, minArea: 0.02),
-                               angle: solidAngle, spacing: solidSpacing),
-                    feature: .topSurface, width: solidW, ePerMM: solidE, ordered: true)
+                addRuns(solidRuns(s.top, angle: solidAngle), feature: .topSurface, ordered: true)
             }
             if p.ironing {
                 let sp = Swift.max(0.05, p.ironingSpacing)

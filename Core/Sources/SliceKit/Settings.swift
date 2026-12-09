@@ -69,6 +69,13 @@ public struct PrinterProfile: Codable, Identifiable, Hashable, Sendable {
     public var maxZAcceleration: Double = 500
     /// Extruder acceleration for retract and unretract moves (mm/s²).
     public var maxRetractAcceleration: Double = 5000
+    /// Largest instantaneous speed change of the Z axis and of the extruder (mm/s): Marlin's `M205 Z E`.
+    /// Used for the time estimate.
+    public var zJerk: Double = 0.4
+    public var eJerk: Double = 4.5
+    /// Extruder limits (mm/s, mm/s²): Marlin's `M203 E` and `M201 E`. Used for the time estimate.
+    public var maxExtruderSpeed: Double = 120
+    public var maxExtruderAcceleration: Double = 5000
     public var retractLength: Double = 0.8
     public var retractSpeed: Double = 40
     public var deretractSpeed: Double = 40

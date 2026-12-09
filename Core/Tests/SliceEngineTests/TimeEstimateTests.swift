@@ -211,6 +211,255 @@ final class TimeEstimateTests: XCTestCase {
         XCTAssertEqual(g.limits.retractAccel, 1250)
     }
 
+    // MARK: Start and end G-code
+
+    func gcodeSeconds(_ text: String, limits: MotionLimits = TimeEstimateTests.mk3s, accel: Float = 1000) -> GCodeMotion {
+        var m = GCodeMotion(limits: limits, accel: accel)
+        m.run(text)
+        m.finish()
+        return m
+    }
+
+    func testGCodeMovesAreTimedLikePlannerBlocks() {
+        // The MK3S purge line: Z to 0.2, out to Y-3, then two extruding moves along X.
+        let g = gcodeSeconds("""
+        G90
+        M83
+        G1 Z0.2 F720
+        G1 Y-3 F1000 ; go outside print area
+        G92 E0
+        G1 X60 E9 F1000 ; intro line
+        G1 X100 E12.5 F1000
+        G92 E0
+        """)
+        let expected = times([block(0, 0, 0.2, feed: 12), block(0, -3, feed: 1000.0 / 60),
+                              block(60, 0, e: 9, feed: 1000.0 / 60), block(40, 0, e: 12.5, feed: 1000.0 / 60)])
+        XCTAssertEqual(g.moveCount, 4)
+        XCTAssertEqual(g.seconds, expected.total, accuracy: 1e-5)
+        XCTAssertEqual(g.position, SIMD3(100, -3, 0.2))
+        XCTAssertGreaterThan(g.seconds, 100 / (1000.0 / 60))   // at least the 100 mm of line at 16.7 mm/s
+    }
+
+    func testDwellIsCountedAndStopsTheMachine() {
+        let moves = "G1 X50 F3000\nG1 X100 F3000"
+        let straight = gcodeSeconds(moves).seconds
+        // Two 50 mm moves joined at speed, against the same moves with a stop and a 2.5 s wait between.
+        let split = times([block(50, 0, feed: 50)]).total * 2
+        XCTAssertEqual(gcodeSeconds("G1 X50 F3000\nG4 P2500\nG1 X100 F3000").seconds, split + 2.5, accuracy: 1e-4)
+        XCTAssertEqual(gcodeSeconds("G1 X50 F3000\nG4 S2\nG1 X100 F3000").seconds, split + 2, accuracy: 1e-4)
+        XCTAssertEqual(gcodeSeconds("G1 X50 F3000\nG4 S2\nG1 X100 F3000").dwellSeconds, 2, accuracy: 1e-6)
+        // `G4` with no time only waits for the moves to finish.
+        XCTAssertEqual(gcodeSeconds("G1 X50 F3000\nG4 ; wait\nG1 X100 F3000").seconds, split, accuracy: 1e-4)
+        XCTAssertLessThan(straight, split)
+    }
+
+    func testHomingLevellingAndHeatingTakeNoTime() {
+        let g = gcodeSeconds("""
+        M862.3 P "MK3S" ; printer model check
+        M140 S60
+        M104 S215
+        M190 S60 ; wait for bed temp
+        M109 S215 ; wait for extruder temp
+        G28 W ; home all without mesh bed level
+        G80 ; mesh bed levelling
+        G29
+        QUAD_GANTRY_LEVEL
+        BED_MESH_CALIBRATE PROFILE=default
+        PRINT_START BED=60 EXTRUDER=215
+        M84
+        """)
+        XCTAssertEqual(g.seconds, 0)
+        XCTAssertEqual(g.moveCount, 0)
+        // Homing leaves the homed axes at zero, so the move after it is measured from there.
+        let after = gcodeSeconds("G1 X80 Y40 Z10 F3000\nG28 X Y\nG1 X30 F3000")
+        XCTAssertEqual(after.position, SIMD3(30, 0, 10))
+        let first = times([block(80, 40, 10, feed: 50)]).total, second = times([block(30, 0, feed: 50)]).total
+        XCTAssertEqual(after.seconds, first + second, accuracy: 1e-4)
+    }
+
+    func testGCodeModesAndAccelerationCommands() {
+        // Relative positioning, absolute extrusion, and M204 before a move.
+        let g = gcodeSeconds("""
+        G91
+        G1 Z5 F600
+        G90
+        M82
+        G92 E10
+        M204 S500
+        G1 X100 E13 F3000
+        G1 E12.2 F2100
+        """)
+        let expected = times([block(0, 0, 5, feed: 10), block(100, 0, e: 3, feed: 50, accel: 500), block(0, 0, e: -0.8, feed: 35)])
+        XCTAssertEqual(g.seconds, expected.total, accuracy: 1e-5)
+        // Klipper: SET_VELOCITY_LIMIT sets the acceleration of the moves after it.
+        let k = gcodeSeconds("SET_VELOCITY_LIMIT ACCEL=2000\nG1 X100 F6000", limits: Self.klipper, accel: 5000)
+        XCTAssertEqual(k.seconds, 1.05, accuracy: 1e-4)
+    }
+
+    func testPrintTimeIncludesStartAndEndGCode() throws {
+        var model = ProjectModel(settings: mk3sSettings())
+        model.addMesh(Primitives.make(id: "cube")!, name: "cube")
+        let r = try SliceEngine.slice(objects: model.objects, settings: model.settings)
+        let moves = r.layers.reduce(0.0) { sum, layer in sum + layer.moves.reduce(0.0) { $0 + Double($1.duration) } }
+        // Start: Z to 0.2 mm, 3 mm out in Y, 100 mm of intro line at 1000 mm/min. About 6 s.
+        XCTAssertEqual(r.stats.startGCodeTime, 6.2, accuracy: 0.3)
+        // End: retract, lift 1 mm, park at X0 Y200, lift to 49 mm above the print at 12 mm/s. About 7 s.
+        XCTAssertGreaterThan(r.stats.endGCodeTime, 4.5)
+        XCTAssertLessThan(r.stats.endGCodeTime, 9)
+        // The total is the moves plus those two, and nothing else.
+        XCTAssertEqual(r.stats.totalTime, moves + r.stats.startGCodeTime + r.stats.endGCodeTime, accuracy: 0.01)
+        // The timed text is the text that is written.
+        let custom = GCodeEmitter.customGCode(settings: r.settings, layers: r.layers, stats: r.stats)
+        let text = GCodeWriter.gcode(for: r)
+        XCTAssertTrue(text.contains(custom.start.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertTrue(text.contains(custom.end))
+        XCTAssertTrue(custom.end.contains("G1 Z21 F720"))   // {lift_z}: 1 mm above the 20 mm cube
+
+        // A dwell in custom start G-code is counted; a homing move is not.
+        var dwell = model.settings
+        dwell.printer.startGCode += "\nG28 X\nG4 S30\n"
+        let slow = try SliceEngine.slice(objects: model.objects, settings: dwell)
+        XCTAssertEqual(slow.stats.startGCodeTime, r.stats.startGCodeTime + 30, accuracy: 0.01)
+        XCTAssertEqual(slow.stats.totalTime, r.stats.totalTime + 30, accuracy: 0.05)
+
+        // No end G-code: the built-in sequence (retract, 5 mm lift at 10 mm/s) is timed instead.
+        var bare = model.settings
+        bare.printer.startGCode = ""
+        bare.printer.endGCode = ""
+        let plain = try SliceEngine.slice(objects: model.objects, settings: bare)
+        XCTAssertEqual(plain.stats.startGCodeTime, 0)
+        XCTAssertEqual(plain.stats.endGCodeTime, 0.55, accuracy: 0.1)
+    }
+
+    // MARK: Per-printer limits
+
+    func testZAndExtruderLimitsComeFromThePrinter() {
+        // Prusa's own profiles: Z jerk 0.4 and E jerk 4.5 on the MK3S, 2 and 10 on the MK4S.
+        let mk4s = MotionLimits(printer: ProfileLibrary.printer(id: "prusa-mk4s")!)
+        XCTAssertEqual(mk4s.jerk, SIMD4(8, 8, 2, 10))
+        XCTAssertEqual(mk4s.maxFeed, SIMD4(300, 300, 40, 100))
+        XCTAssertEqual(mk4s.maxAccel, SIMD4(4000, 4000, 200, 2500))
+        XCTAssertEqual(mk4s.retractAccel, 2500)
+        let a1 = MotionLimits(printer: ProfileLibrary.printer(id: "bambu-a1")!)
+        XCTAssertEqual(a1.jerk, SIMD4(9, 9, 3, 3))
+        XCTAssertEqual(a1.maxFeed.z, 30)
+        XCTAssertEqual(a1.maxAccel.z, 1500)
+        XCTAssertEqual(a1.maxFeed.w, 30)
+
+        // A changed profile changes the plan: a retraction after a line brakes to the extruder's jerk speed.
+        var printer = ProfileLibrary.printer(id: "prusa-mk3s")!
+        let line = [block(100, 0, e: 3.3, feed: 50), block(0, 0, e: -0.8, feed: 35)]
+        let base = times(line, limits: MotionLimits(printer: printer))
+        XCTAssertEqual(Double(base.each[0]), 0.042 + 0.0455 + 97.5421 / 50, accuracy: 2e-4)   // 8 → 50 → 4.5 mm/s
+        printer.eJerk = 10
+        let loose = times(line, limits: MotionLimits(printer: printer))
+        XCTAssertEqual(Double(loose.each[0]), 0.042 + 0.040 + 97.582 / 50, accuracy: 2e-4)    // 8 → 50 → 10 mm/s
+        // Z jerk: a 0.2 mm hop at 12 mm/s and 200 mm/s² starts and stops at the Z jerk speed.
+        let hop = [block(0, 0, 0.2, feed: 12)]
+        let slowHop = times(hop, limits: MotionLimits(printer: printer)).total
+        printer.zJerk = 2
+        let fastHop = times(hop, limits: MotionLimits(printer: printer)).total
+        // From 0.4 mm/s it peaks at √(0.4² + 200 · 0.2) = 6.337 mm/s; from 2 mm/s at √(2² + 40) = 6.633 mm/s.
+        XCTAssertEqual(slowHop, 2 * (6.3372 - 0.4) / 200, accuracy: 1e-4)
+        XCTAssertEqual(fastHop, 2 * (6.6332 - 2) / 200, accuracy: 1e-4)
+        // Extruder speed and acceleration limits bound a retraction.
+        printer.maxExtruderSpeed = 20
+        printer.maxRetractAcceleration = 5000
+        printer.maxExtruderAcceleration = 800
+        let l = MotionLimits(printer: printer)
+        XCTAssertEqual(l.maxFeed.w, 20)
+        XCTAssertEqual(l.maxAccel.w, 800)
+        // 5 mm at 20 mm/s and 800 mm/s² from and to 10 mm/s: 0.1875 mm and 0.0125 s each end.
+        XCTAssertEqual(times([block(0, 0, e: -5, feed: 60)], limits: l).total, 0.025 + 4.625 / 20, accuracy: 1e-4)
+    }
+
+    func testEveryPrinterCarriesMachineLimits() {
+        for p in ProfileLibrary.printers {
+            XCTAssertGreaterThan(p.jerk, 0, p.id)
+            XCTAssertGreaterThan(p.zJerk, 0, p.id)
+            XCTAssertGreaterThan(p.eJerk, 0, p.id)
+            XCTAssertGreaterThan(p.maxExtruderSpeed, 0, p.id)
+            XCTAssertGreaterThan(p.maxExtruderAcceleration, 0, p.id)
+            XCTAssertGreaterThanOrEqual(p.maxTravelSpeed, p.maxPrintSpeed, p.id)
+        }
+        // The settings can be read and written by name.
+        var s = mk3sSettings()
+        for key in ["zJerk", "eJerk", "maxExtruderSpeed", "maxExtruderAcceleration"] {
+            XCTAssertNotNil(SettingsSchema.all.first { $0.key == key || $0.key.hasSuffix("." + key) }, key)
+        }
+        let zJerkKey = SettingsSchema.all.first { $0.key == "zJerk" || $0.key.hasSuffix(".zJerk") }?.key ?? "zJerk"
+        XCTAssertNoThrow(try SettingsSchema.set(zJerkKey, json: 2.0, in: &s))
+        XCTAssertEqual(s.printer.zJerk, 2)
+    }
+
+    // MARK: Klipper model against the Python reference
+
+    /// Values from `klipper_ref.py`, an independent Python reading of Klipper's `toolhead.py`,
+    /// `kinematics/extruder.py` and `kinematics/cartesian.py`, run on the same moves. Limits as below:
+    /// max_velocity 300, Z 20 mm/s and 500 mm/s², extruder 120 mm/s and 5000 mm/s², corner velocity 5.
+    func testKlipperMatchesThePythonReference() {
+        // 1. A wall with a z-hop travel: lift, travel, drop, unretract, three sides of a square, retract.
+        let hop = times([
+            block(0, 0, 0.4, feed: 10, accel: 5000),
+            block(30, 20, feed: 200, accel: 5000),
+            block(0, 0, -0.4, feed: 10, accel: 5000),
+            block(0, 0, e: 0.8, feed: 35, accel: 5000),
+            block(20, 0, e: 0.66, feed: 60, accel: 3000),
+            block(0, 20, e: 0.66, feed: 60, accel: 3000),
+            block(-20, 0, e: 0.66, feed: 60, accel: 3000),
+            block(0, 0, e: -0.8, feed: 35, accel: 3000),
+        ], limits: Self.klipper)
+        XCTAssertEqual(hop.total, 1.447314, accuracy: 2e-4)
+        let each1: [Double] = [0.057088, 0.219648, 0.057088, 0.029857, 0.351736, 0.350139, 0.351736, 0.030022]
+        for (k, t) in each1.enumerated() { XCTAssertEqual(Double(hop.each[k]), t, accuracy: 1e-4, "move \(k)") }
+
+        // 2. A curve of short segments at changing accelerations, a shallow corner into a long
+        // line, and a run of braking-only moves at its end.
+        var curve: [MotionBlock] = []
+        for k in 0..<24 {
+            let a0 = Float(k) * .pi / 24, a1 = Float(k + 1) * .pi / 24
+            curve.append(block(10 * (cos(a1) - cos(a0)), 10 * (sin(a1) - sin(a0)), e: 0.043, feed: 120, accel: k < 12 ? 2000 : 4000))
+        }
+        curve.append(block(-60, -8, e: 2, feed: 150, accel: 4000))
+        for _ in 0..<6 { curve.append(block(-0.5, 0, e: 0.016, feed: 150, accel: 4000)) }
+        curve.append(block(0, 0.4, 0.2, feed: 150, accel: 4000))
+        let c = times(curve, limits: Self.klipper)
+        XCTAssertEqual(c.total, 0.936745, accuracy: 5e-4)
+        let each2: [Int: Double] = [0: 0.036182, 5: 0.017201, 11: 0.017201, 12: 0.015980, 23: 0.025873, 24: 0.426354, 25: 0.006181, 28: 0.005475, 30: 0.015164, 31: 0.037775]
+        for (k, t) in each2 { XCTAssertEqual(Double(c.each[k]), t, accuracy: 1e-4, "move \(k)") }
+    }
+
+    /// Slices the given models for the Voron 2.4 and prints what the engine reports next to the planner
+    /// run over the emitted G-code; the files are written so `klipper_ref.py` can time the same moves.
+    /// `MACSLICE_KLIPPER_STL=/a.stl,/b.stl MACSLICE_KLIPPER_OUT=/dir swift test --filter testKlipperReferenceHarness`
+    func testKlipperReferenceHarness() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let list = env["MACSLICE_KLIPPER_STL"], !list.isEmpty, let out = env["MACSLICE_KLIPPER_OUT"] else {
+            throw XCTSkip("set MACSLICE_KLIPPER_STL and MACSLICE_KLIPPER_OUT to compare with klipper_ref.py")
+        }
+        let printer = ProfileLibrary.printer(id: env["MACSLICE_KLIPPER_PRINTER"] ?? "voron-24-350")!
+        let settings = PrintSettings(printer: printer,
+                                     filament: ProfileLibrary.filaments.first { $0.id == "pla" }!,
+                                     process: ProfileLibrary.processes.first { $0.id == "std-020" }!)
+        for path in list.split(separator: ",") {
+            let url = URL(fileURLWithPath: String(path))
+            var model = ProjectModel(settings: settings)
+            for mesh in try MeshIO.load(url: url) { model.addMesh(mesh, name: mesh.name) }
+            let r = try SliceEngine.slice(objects: model.objects, settings: model.settings)
+            let text = GCodeWriter.gcode(for: r)
+            let name = url.deletingPathExtension().lastPathComponent
+            try text.write(toFile: out + "/klipper-\(name).gcode", atomically: true, encoding: .utf8)
+            let limits = MotionLimits(printer: printer)
+            let whole = GCodeMotion.seconds(of: text, limits: limits, accel: Float(printer.maxAcceleration))
+            let body = r.stats.totalTime - r.stats.startGCodeTime - r.stats.endGCodeTime
+            print(String(format: "KLIPPER %@ reported=%.3f start=%.3f body=%.3f end=%.3f planner-on-gcode=%.3f layers=%d",
+                         name, r.stats.totalTime, r.stats.startGCodeTime, body, r.stats.endGCodeTime, whole, r.layers.count))
+            print(String(format: "KLIPPERARGS %@ --max-velocity %.0f --max-accel %.0f --max-z-velocity %.0f --max-z-accel %.0f --max-e-velocity %.0f --max-e-accel %.0f",
+                         name, limits.maxFeed.x, limits.maxAccel.x, limits.maxFeed.z, limits.maxAccel.z, limits.maxFeed.w,
+                         Swift.min(limits.retractAccel, limits.maxAccel.w)))
+        }
+    }
+
     // MARK: Comparison harness
 
     struct ParsedGCode {
@@ -395,6 +644,25 @@ final class TimeEstimateTests: XCTestCase {
             func pct(_ v: Double) -> String { ref > 0 ? String(format: "%+.1f%%", (v / ref - 1) * 100) : "n/a" }
             print(String(format: "ESTIMATE %@ embedded=%.0fs planner=%.0fs (%@) engine=%.0fs (%@) blocks=%d",
                          URL(fileURLWithPath: String(path)).lastPathComponent, ref, whole, pct(whole), perLayer, pct(perLayer), g.blocks.count))
+            // The whole file, start and end G-code included, through the interpreter that times MacSlice's
+            // own start and end sequences. PrusaSlicer caps M204 at its machine_max_acceleration_extruding
+            // (1250) and _travel (1500) for this printer.
+            func interpret(_ gcode: String) -> GCodeMotion {
+                var m = GCodeMotion(limits: Self.mk3s, accel: 1250)
+                m.maxPrintAccel = 1250
+                m.maxTravelAccel = 1500
+                m.run(gcode)
+                m.finish()
+                return m
+            }
+            let all = interpret(text)
+            // Start: up to the first layer change. End: from PrusaSlicer's end marker on.
+            let startText = text.range(of: ";LAYER_CHANGE").map { String(text[..<$0.lowerBound]) } ?? ""
+            let endText = text.range(of: "; Filament-specific end gcode", options: .backwards).map { String(text[$0.lowerBound...]) } ?? ""
+            let startOnly = interpret(startText)
+            print(String(format: "WHOLEFILE %@ embedded=%.0fs interpreter=%.1fs (%@) moves=%d  start block alone=%.1fs (%d moves)  end marker found=%@",
+                         URL(fileURLWithPath: String(path)).lastPathComponent, ref, all.seconds, pct(all.seconds), all.moveCount,
+                         startOnly.seconds, startOnly.moveCount, endText.isEmpty ? "no" : "yes"))
             if ProcessInfo.processInfo.environment["MACSLICE_ESTIMATE_LAYERS"] != nil {
                 var perLayerTime = [Double](repeating: 0, count: (g.layerOf.max() ?? 0) + 1)
                 var naive = perLayerTime

@@ -147,8 +147,15 @@ public struct FeatureStats: Sendable, Codable {
 }
 
 public struct PrintStats: Sendable {
-    /// seconds
+    /// seconds, the printer's start and end G-code included
     public var totalTime: Double = 0
+    /// Seconds of motion and dwell in the printer's start and end G-code (heating, homing and bed
+    /// levelling are not counted). Both are part of `totalTime`.
+    public var startGCodeTime: Double = 0
+    public var endGCodeTime: Double = 0
+    /// Seconds spent printing the layers: `totalTime` without the start and end G-code. Per-feature
+    /// times add up to this, so shares of the print are taken from it.
+    public var layerTime: Double { Swift.max(0, totalTime - startGCodeTime - endGCodeTime) }
     /// mm of filament
     public var filamentLength: Double = 0
     /// mm³

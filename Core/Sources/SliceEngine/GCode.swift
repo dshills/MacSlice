@@ -114,28 +114,8 @@ struct GCodeEmitter {
         let firstSlot = Int(result.layers.first?.moves.first?.tool ?? 0)
         let fil = s.filament(slot: firstSlot)
         let bedFil = s.filament(slot: MultiMaterial.bedSlot(layers: result.layers, settings: s))
-        let vars: [String: String] = [
-            "nozzle_temp": fmt(fil.nozzleTemp, 0),
-            "nozzle_temp_first_layer": fmt(fil.nozzleTempFirstLayer, 0),
-            "bed_temp": fmt(pr.heatedBed ? bedFil.bedTemp : 0, 0),
-            "bed_temp_first_layer": fmt(pr.heatedBed ? bedFil.bedTempFirstLayer : 0, 0),
-            "bed_width": fmt(pr.bedWidth, 1),
-            "bed_depth": fmt(pr.bedDepth, 1),
-            "max_z": fmt(pr.maxHeight, 1),
-            "first_layer_height": fmt(proc.firstLayerHeight, 3),
-            "filament_type": fil.type,
-            "print_min_x": fmt(stats.printMin.x - ox, 2),
-            "print_min_y": fmt(stats.printMin.y - oy, 2),
-            "print_max_x": fmt(stats.printMax.x - ox, 2),
-            "print_max_y": fmt(stats.printMax.y - oy, 2),
-            "layer_count": String(stats.layerCount),
-            "print_time": Self.timeString(stats.totalTime),
-            "nozzle_diameter": fmt(pr.nozzleDiameter, 2),
-            // Absolute heights for end G-code: just clear of the print, and raised to present it.
-            "lift_z": fmt(Swift.min(stats.maxZ + 1, pr.maxHeight), 2),
-            "park_z": fmt(Swift.min(stats.maxZ + 49, pr.maxHeight), 2),
-        ]
-        let start = Self.substitute(pr.startGCode, vars)
+        let custom = Self.customGCode(settings: s, layers: result.layers, stats: stats)
+        let start = custom.start
         let upper = start.uppercased()
         // If the user's start G-code does not heat, do it for them.
         if pr.heatedBed, bedFil.bedTempFirstLayer > 0, !upper.contains("M140"), !upper.contains("M190") {
@@ -179,7 +159,7 @@ struct GCodeEmitter {
         var curFan = -1
         var curAccel = -1.0
         var curFeature: FeatureType? = nil
-        var elapsed = 0.0
+        var elapsed = stats.startGCodeTime
         var lastProgress = -1
         var calBand = -1
 
@@ -361,28 +341,89 @@ struct GCodeEmitter {
 
         // End sequence
         o.line("; --- end G-code ---")
-        o.line("M107")
-        let end = Self.substitute(pr.endGCode, vars).trimmingCharacters(in: .whitespacesAndNewlines)
-        if end.isEmpty {
-            o.line("G1 E-\(fmt(Swift.max(1, s.resolvedRetractLength), 2)) F2400")
-            o.line("G91")
-            o.line("G1 Z5 F600")
-            o.line("G90")
-            o.line("M104 S0")
-            o.line("M140 S0")
-            o.line("M84")
-        } else {
-            o.line(end)
-        }
+        o.line(custom.end)
         o.line("M73 P100 R0")
         o.line("; MacSlice — \(stats.layerCount) layers, \(Self.timeString(stats.totalTime)), \(fmt(stats.filamentWeight, 1)) g")
         return String(decoding: o.buf, as: UTF8.self)
     }
 
-    private func fmt(_ v: Double, _ decimals: Int) -> String {
+    private func fmt(_ v: Double, _ decimals: Int) -> String { Self.fmt(v, decimals) }
+
+    private static func fmt(_ v: Double, _ decimals: Int) -> String {
         var o = Out()
         o.num(v, decimals)
         return String(decoding: o.buf, as: UTF8.self)
+    }
+
+    /// The printer's start and end sequences exactly as they are written to the file: placeholders
+    /// filled in, the fan switched off, and the built-in end sequence when the profile has none.
+    static func customGCode(settings s: PrintSettings, layers: [SlicedLayer], stats: PrintStats) -> (start: String, end: String) {
+        let pr = s.printer, proc = s.process
+        let ox = pr.originAtCenter ? pr.bedWidth / 2 : 0
+        let oy = pr.originAtCenter ? pr.bedDepth / 2 : 0
+        // Nozzle temperatures are those of the slot the print starts with; the bed keeps the temperature
+        // of the filament covering most of the first layer.
+        let fil = s.filament(slot: Int(layers.first?.moves.first?.tool ?? 0))
+        let bedFil = s.filament(slot: MultiMaterial.bedSlot(layers: layers, settings: s))
+        let vars: [String: String] = [
+            "nozzle_temp": fmt(fil.nozzleTemp, 0),
+            "nozzle_temp_first_layer": fmt(fil.nozzleTempFirstLayer, 0),
+            "bed_temp": fmt(pr.heatedBed ? bedFil.bedTemp : 0, 0),
+            "bed_temp_first_layer": fmt(pr.heatedBed ? bedFil.bedTempFirstLayer : 0, 0),
+            "bed_width": fmt(pr.bedWidth, 1),
+            "bed_depth": fmt(pr.bedDepth, 1),
+            "max_z": fmt(pr.maxHeight, 1),
+            "first_layer_height": fmt(proc.firstLayerHeight, 3),
+            "filament_type": fil.type,
+            "print_min_x": fmt(stats.printMin.x - ox, 2),
+            "print_min_y": fmt(stats.printMin.y - oy, 2),
+            "print_max_x": fmt(stats.printMax.x - ox, 2),
+            "print_max_y": fmt(stats.printMax.y - oy, 2),
+            "layer_count": String(stats.layerCount),
+            "print_time": timeString(stats.totalTime),
+            "nozzle_diameter": fmt(pr.nozzleDiameter, 2),
+            // Absolute heights for end G-code: just clear of the print, and raised to present it.
+            "lift_z": fmt(Swift.min(stats.maxZ + 1, pr.maxHeight), 2),
+            "park_z": fmt(Swift.min(stats.maxZ + 49, pr.maxHeight), 2),
+        ]
+        let start = substitute(pr.startGCode, vars)
+        var end = substitute(pr.endGCode, vars).trimmingCharacters(in: .whitespacesAndNewlines)
+        if end.isEmpty {
+            end = ["G1 E-\(fmt(Swift.max(1, s.resolvedRetractLength), 2)) F2400", "G91", "G1 Z5 F600", "G90",
+                   "M104 S0", "M140 S0", "M84"].joined(separator: "\n")
+        }
+        return (start, "M107\n" + end)
+    }
+
+    /// Seconds the start and end sequences take: their moves and dwells, planned like the rest of the
+    /// print. Heating, homing and bed levelling are not counted. `stats` needs the print's extent and
+    /// height (the placeholders use them), not its time.
+    static func customGCodeTime(layers: [SlicedLayer], stats: PrintStats, cfg: Cfg) -> (start: Double, end: Double) {
+        let s = cfg.s
+        let pr = s.printer
+        let custom = customGCode(settings: s, layers: layers, stats: stats)
+        let limits = MotionLimits(printer: pr)
+        // Start: nothing has set an acceleration yet, so the machine's own limit applies.
+        let start = GCodeMotion.seconds(of: custom.start, limits: limits, accel: Float(Swift.max(50, pr.maxAcceleration)))
+        // End: carries on from where, and how, the last layer stopped.
+        var accel = Float(cfg.acceleration(.travel, layer: Swift.max(0, layers.count - 1)))
+        var from = SIMD3<Float>(0, 0, 0)
+        var feed: Float = 25
+        if let last = layers.last, let m = last.moves.last {
+            let ox = pr.originAtCenter ? pr.bedWidth / 2 : 0
+            let oy = pr.originAtCenter ? pr.bedDepth / 2 : 0
+            from = SIMD3(m.x - Float(ox), m.y - Float(oy), m.z)
+            feed = m.feedrate
+            if let moved = last.moves.last(where: { $0.feature != .retract && $0.feature != .unretract }) {
+                accel = Float(cfg.acceleration(moved.feature, layer: layers.count - 1))
+            }
+        }
+        let end = GCodeMotion.seconds(of: custom.end, limits: limits, accel: accel) { m in
+            m.position = from
+            m.feed = feed
+            m.relativeE = true
+        }
+        return (start, end)
     }
 
     static func timeString(_ seconds: Double) -> String {
