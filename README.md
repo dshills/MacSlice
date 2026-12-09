@@ -2,6 +2,19 @@
 
 A native macOS slicer for FDM 3D printers. Swift, SwiftUI and Metal, with its own slicing engine and a built-in MCP server so an AI assistant can drive it. No third-party dependencies.
 
+![Sliced tool paths in Preview, coloured by feature, with time and filament estimates](docs/screenshots/preview.jpg)
+
+## Screenshots
+
+| Prepare | Layer view |
+| --- | --- |
+| ![Four models on the Prusa MK3S bed in Prepare, with the transform panel and settings inspector](docs/screenshots/prepare.jpg) | ![Preview cut at layer 41, showing walls, infill and supports](docs/screenshots/layers.jpg) |
+| Arrange models, pick printer, filament and process presets, and edit settings in the inspector. | Scrub through layers to see walls, infill and supports as they will print. |
+
+**Paint-on supports.** Brush on where supports must go (blue) or must not go (red). The same tool paints seam positions.
+
+![Paint Supports tool with enforce strokes in blue and block strokes in red](docs/screenshots/paint-supports.jpg)
+
 ## Build and run
 
 Requires Xcode 16+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
