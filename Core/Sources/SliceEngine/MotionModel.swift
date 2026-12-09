@@ -393,7 +393,13 @@ enum ArcSegmentation: Equatable {
     }
 }
 
-/// Geometry of one `G2` / `G3` move in the XY plane.
+/// The plane `G2` / `G3` turn in: `G17`, `G18`, `G19`. MacSlice's own arc fitting writes `G17` arcs
+/// only; the other two planes come up in start, end and custom G-code.
+enum ArcPlane {
+    case xy, zx, yz
+}
+
+/// Geometry of one `G2` / `G3` move in its plane (XY unless `G18` / `G19` chose another).
 struct ArcPath {
     var start: SIMD2<Double>
     var end: SIMD2<Double>
@@ -463,8 +469,9 @@ struct ArcPath {
 /// Times G-code text with the motion planner, the way firmware would run it: the hand-written start
 /// and end sequences of a printer profile, or a whole file from another slicer.
 ///
-/// Counted: `G0`/`G1` moves, `G2`/`G3` arcs in the XY plane (cut into the segments the firmware makes
-/// of them, see `ArcSegmentation`; an arc in another plane counts as its chord) and `G4` dwells.
+/// Counted: `G0`/`G1` moves, `G2`/`G3` arcs (cut into the segments the firmware makes of them, see
+/// `ArcSegmentation`, in the plane `G17`–`G19` selected where the firmware has those commands, see
+/// `ArcPlane`) and `G4` dwells.
 /// Tracked without taking time: `G90`/`G91`, `M82`/`M83`, `G92`, `G17`–`G19`, `M220`, the
 /// acceleration and limit commands (`M201`, `M203`,
 /// `M204`, `M205`, `SET_VELOCITY_LIMIT`). Not counted: heating, homing (`G28`, which leaves the homed
@@ -493,12 +500,38 @@ struct GCodeMotion {
     /// `G2` / `G3` moves read so far, and their length measured along the arcs (mm).
     private(set) var arcCount = 0
     private(set) var arcLength = 0.0
-    /// Cleared by `G18` / `G19`: arcs then lie in another plane and are timed as their chord.
-    private var arcPlaneXY = true
+    /// Whether a Marlin build has `CNC_WORKSPACE_PLANES`, which gives it `G17`–`G19`. Stock Marlin
+    /// (Configuration_adv.h has the option commented out) and the Prusa MK3 firmware (no such commands
+    /// in its Marlin_main.cpp) do not: they report `G18` / `G19` as unknown and go on turning every
+    /// arc in XY from its `I` and `J` words. Klipper's `[gcode_arcs]` always has the three planes.
+    var marlinWorkspacePlanes = false
+    /// The plane the last `G17` / `G18` / `G19` named, whether or not the firmware acts on it.
+    private var arcPlane = ArcPlane.xy
     private var eAbs: Float = 0
     private var pending: [MotionBlock] = []
 
     typealias Word = (letter: UInt8, value: Float?)
+
+    /// Axis indices (0 = X, 1 = Y, 2 = Z) an arc is read in: it turns from `p` towards `q` for `G3`
+    /// and the other way for `G2`, and travels evenly along `l`. The centre comes from the two of
+    /// `I`, `J`, `K` that belong to `p` and `q`.
+    ///
+    /// - Klipper (`_cmd_inner` in klippy/extras/gcode_arcs.py): `G18` is (X, Z) with Y along, `G19` is
+    ///   (Y, Z) with X along, and `planArc` applies the same sense of rotation in all three.
+    /// - Marlin with `CNC_WORKSPACE_PLANES` (`plan_arc` in G2_G3.cpp): `G18` is (Z, X) with Y along —
+    ///   the usual CNC reading, so a `G2` there turns the opposite way from Klipper's when both are
+    ///   drawn with X to the right and Z up — and `G19` is (Y, Z) with X along.
+    /// - Marlin without that option, and the Prusa MK3 firmware: XY always.
+    private var arcAxes: (p: Int, q: Int, l: Int) {
+        let klipper: Bool
+        if case .klipper = arcs { klipper = true } else { klipper = false }
+        guard klipper || marlinWorkspacePlanes else { return (0, 1, 2) }
+        switch arcPlane {
+        case .xy: return (0, 1, 2)
+        case .zx: return klipper ? (0, 2, 1) : (2, 0, 1)
+        case .yz: return (1, 2, 0)
+        }
+    }
 
     init(limits: MotionLimits, accel: Float) {
         self.limits = limits
@@ -611,7 +644,8 @@ struct GCodeMotion {
         case 0, 1, 2, 3:
             var target = position
             var de: Float = 0
-            var offset = SIMD2<Double>(0, 0)
+            // The I, J, K words: the arc's centre measured from its start, along X, Y and Z.
+            var centreWords = SIMD3<Double>(0, 0, 0)
             var radius: Double? = nil
             let relE = relativeE ?? relativeXYZ
             for (c, value) in words {
@@ -624,27 +658,39 @@ struct GCodeMotion {
                     de = relE ? v : v - eAbs
                     eAbs = relE ? eAbs + v : v
                 case 70: if v > 0 { feed = v / 60 }
-                case 73: offset.x = Double(v)
-                case 74: offset.y = Double(v)
+                case 73: centreWords.x = Double(v)
+                case 74: centreWords.y = Double(v)
+                case 75: centreWords.z = Double(v)
                 case 82: radius = Double(v)
                 default: break
                 }
             }
             let d = target - position
             let moving = simd_length(d) > 1e-6
-            if code >= 2, arcPlaneXY {
-                let a = SIMD2(Double(position.x), Double(position.y)), b = SIMD2(Double(target.x), Double(target.y))
+            if code >= 2 {
+                // The two axes the arc turns in and the one it only travels along, in the firmware's order.
+                let axes = arcAxes
+                let from3 = SIMD3(Double(position.x), Double(position.y), Double(position.z))
+                let to3 = SIMD3(Double(target.x), Double(target.y), Double(target.z))
+                let a = SIMD2(from3[axes.p], from3[axes.q]), b = SIMD2(to3[axes.p], to3[axes.q])
+                let offset = SIMD2(centreWords[axes.p], centreWords[axes.q])
                 let arc = radius.map { ArcPath(from: a, to: b, radius: $0, clockwise: code == 2) }
                     ?? ArcPath(from: a, to: b, offset: offset, clockwise: code == 2)
                 // No centre, or nothing to turn through: firmware reports an error or ignores the line.
                 guard let arc else { return }
-                // The firmware runs the arc as short straight moves that share the feed and the Z travel evenly.
-                let points = arc.points(arcs, linear: Double(d.z))
+                // The firmware runs the arc as short straight moves that share the feed and the travel
+                // along the third axis evenly.
+                let along = to3[axes.l] - from3[axes.l]
+                let points = arc.points(arcs, linear: along)
                 let accel = de <= 0 ? Swift.min(travelAccel, maxTravelAccel) : Swift.min(printAccel, maxPrintAccel)
                 let share = 1 / Float(points.count)
                 var from = a
                 for p in points {
-                    pending.append(MotionBlock(delta: SIMD4(Float(p.x - from.x), Float(p.y - from.y), d.z * share, de * share),
+                    var step = SIMD3<Float>(0, 0, 0)
+                    step[axes.p] = Float(p.x - from.x)
+                    step[axes.q] = Float(p.y - from.y)
+                    step[axes.l] = Float(along) * share
+                    pending.append(MotionBlock(delta: SIMD4(step.x, step.y, step.z, de * share),
                                                feed: feed * feedFactor, accel: accel))
                     from = p
                 }
@@ -706,8 +752,9 @@ struct GCodeMotion {
                 position = .zero
                 eAbs = 0
             }
-        case 17: arcPlaneXY = true
-        case 18, 19: arcPlaneXY = false
+        case 17: arcPlane = .xy
+        case 18: arcPlane = .zx
+        case 19: arcPlane = .yz
         case 10, 11, 20, 21:
             break
         default:

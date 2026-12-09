@@ -33,6 +33,10 @@ private func mk3s(id: String, name: String, layer: Double, top: Int, bottom: Int
     p.infillDensity = 15
     p.infillPattern = pattern
     p.infillOverlap = 15
+    // Prusa's profiles turn the small-area rule off (PrusaSlicer's own default is 70 mm²) and keep
+    // the vertical shells on.
+    p.solidInfillBelowArea = 0
+    p.ensureVerticalShells = true
     p.elephantFootCompensation = 0.2
     p.firstLayerSpeed = 20
     p.outerWallSpeed = outerWall

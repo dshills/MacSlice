@@ -33,6 +33,8 @@ struct WipeTower {
     let purgeVolume: Double
     /// Where the settings asked for the tower, when it had to be moved to fit the bed.
     var movedFrom: Vec2? = nil
+    /// The unprintable part of the bed the tower was moved off, when that is why it moved.
+    var movedOff: BedRect? = nil
 
     /// Sizes a tower for the given layers, or returns nil when no layer changes filament.
     static func make(layers: [LayerUse], cfg: Cfg) -> WipeTower? {
@@ -65,8 +67,21 @@ struct WipeTower {
             let cy = Swift.min(Swift.max(y0, edge), pr.bedDepth - depth - edge)
             if abs(cx - x0) > 1e-6 || abs(cy - y0) > 1e-6 { moved = Vec2(x0, y0); x0 = cx; y0 = cy }
         }
+        // A tower on a part of the bed the printer cannot print on goes to the nearest spot clear of it.
+        var movedOff: BedRect? = nil
+        let areas = pr.unprintableRects
+        if pr.bedShape == .rectangular, !areas.isEmpty,
+           let hit = areas.first(where: { $0.overlaps(minX: x0 - edge, minY: y0 - edge, maxX: x0 + width + edge, maxY: y0 + depth + edge, tolerance: 1e-6) }),
+           let spot = BedRect.nearestClearCorner(width: width, depth: depth, wanted: Vec2(x0, y0), bedWidth: pr.bedWidth,
+                                                 bedDepth: pr.bedDepth, margin: edge, avoiding: areas) {
+            if moved == nil { moved = Vec2(x0, y0) }
+            movedOff = hit
+            x0 = spot.x
+            y0 = spot.y
+        }
         return WipeTower(x0: x0, y0: y0, width: width, depth: depth,
-                         bandDepth: bandDepth, bands: bands, lastLayer: last, purgeVolume: volume, movedFrom: moved)
+                         bandDepth: bandDepth, bands: bands, lastLayer: last, purgeVolume: volume, movedFrom: moved,
+                         movedOff: movedOff)
     }
 
     /// mm³ pushed through after each change with these settings.
@@ -196,12 +211,22 @@ struct WipeTower {
         let pr = cfg.s.printer
         let p = cfg.p
         let brim = Self.brimMargin(cfg)
-        if let from = movedFrom {
+        if let from = movedFrom, let area = movedOff {
+            out.append(String(format: "The wipe tower at X%.0f Y%.0f would stand on %@, so it was moved to X%.0f Y%.0f.",
+                              from.x, from.y, BedAreaCheck.describe(area), x0, y0))
+        } else if let from = movedFrom {
             out.append(String(format: "The wipe tower does not fit on the bed at X%.0f Y%.0f, so it was moved to X%.0f Y%.0f.",
                               from.x, from.y, x0, y0))
         } else if x0 - brim < 0 || y0 - brim < 0 || x0 + width + brim > pr.bedWidth || y0 + depth + brim > pr.bedDepth {
             out.append(String(format: "The wipe tower (%.0f × %.0f mm at X%.0f Y%.0f) does not fit on the bed. Move it or make it narrower.",
                               width, depth, x0, y0))
+        }
+        // Only where no clear spot was found for it (a bed with next to no usable room).
+        if movedOff == nil,
+           let area = pr.unprintableRects.first(where: {
+               $0.overlaps(minX: x0 - brim, minY: y0 - brim, maxX: x0 + width + brim, maxY: y0 + depth + brim)
+           }) {
+            out.append("The wipe tower stands on \(BedAreaCheck.describe(area)). Move it or make it narrower.")
         }
         // Room for the skirt or brim around the first layer, a small clearance above it.
         var firstMargin = 2.5

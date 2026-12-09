@@ -114,6 +114,7 @@ private struct ObjectRow: View {
 
     var body: some View {
         let inBounds = state.isInsideBuildVolume(object)
+        let blockedArea = inBounds ? state.unprintableArea(under: object) : nil
         HStack(spacing: 8) {
             Image(systemName: object.role.symbol)
                 .foregroundStyle(object.role == .model ? Color(hex: state.displayColorHex(for: object)) : Color.secondary)
@@ -172,6 +173,11 @@ private struct ObjectRow: View {
                     .foregroundStyle(.yellow)
                     .help("This object is outside the build volume")
                     .accessibilityLabel("Outside the build volume")
+            } else if let blockedArea, object.isVisible {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.yellow)
+                    .help("This object stands on a part of the bed this printer cannot print on (\(blockedArea.label))")
+                    .accessibilityLabel("On an unprintable part of the bed")
             }
             Button {
                 state.setVisible(object.id, !object.isVisible)

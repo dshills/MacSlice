@@ -96,6 +96,11 @@ public struct PrinterProfile: Codable, Identifiable, Hashable, Sendable {
     /// Seconds one manual filament swap takes, when `toolChangeGCode` asks a person to do it.
     public var manualFilamentChangeTime: Double = 90
     public var notes: String = ""
+    /// Parts of the plate the printer cannot print on (a purge chute, a cutter, a clip), at any
+    /// height: rectangles separated by `;`, each `x, y, width, depth` in millimetres from the bed's
+    /// front-left corner, for example `0,0,18,28`. Empty when the whole plate is printable.
+    /// `unprintableRects` gives them parsed.
+    public var unprintableAreas: String = ""
 
     /// True when filament is swapped by hand: the change sequence never names the new slot (for
     /// example `M600`), so the printer has one extruder and pauses for the user.
@@ -163,14 +168,25 @@ public struct FilamentProfile: Codable, Identifiable, Hashable, Sendable {
     public var flowRatio: Double = 0.98
     /// mm³/s — extrusion speeds are capped so volumetric flow never exceeds this.
     public var maxVolumetricSpeed: Double = 15
-    /// Part-cooling fan, percent 0–100.
+    /// Part-cooling fan, percent 0–100: the speed for layers that take long enough to cool by themselves.
     public var fanSpeed: Double = 100
     public var bridgeFanSpeed: Double = 100
     /// Fan stays off for this many initial layers.
     public var disableFanFirstLayers: Int = 1
-    /// Layers faster than this (seconds) are slowed down, never below `minPrintSpeed`.
+    /// Layers faster than this (seconds) are slowed down, never below `minPrintSpeed`. The time is
+    /// path length over commanded speed, without acceleration (see `LayerCooling`).
     public var minLayerTime: Double = 6
     public var minPrintSpeed: Double = 10
+    /// Fan for layers that print quickly, percent 0–100: a layer shorter than `minLayerTime` gets this
+    /// much, and a layer shorter than `fanBelowLayerTime` something between this and `fanSpeed`.
+    /// Anything below `fanSpeed` (0 by default) leaves the fan at `fanSpeed` on every layer.
+    public var maxFanSpeed: Double = 0
+    /// Layers shorter than this (seconds) get more fan than `fanSpeed`, rising to `maxFanSpeed` at
+    /// `minLayerTime`. Below `minLayerTime` (0 by default) only layers shorter than that get more.
+    public var fanBelowLayerTime: Double = 0
+    /// The layer (counted from 1) on which the fan first runs at full strength; from the first layer
+    /// it is on, fan and bridge fan grow evenly up to it. 0 switches the fan on at full strength.
+    public var fullFanSpeedLayer: Int = 0
     /// 0 disables emitting a pressure/linear advance command.
     public var pressureAdvance: Double = 0
     /// Overrides the printer retraction length when set (e.g. flexible filaments).
@@ -223,6 +239,12 @@ public struct ProcessProfile: Codable, Identifiable, Hashable, Sendable {
     public var infillAngle: Double = 45
     /// Percent of line width that infill overlaps the innermost wall.
     public var infillOverlap: Double = 15
+    /// Sparse infill regions with less area than this (mm²) are filled solid: a pattern has no room to
+    /// form there and adds no strength. 0 turns the rule off.
+    public var solidInfillBelowArea: Double = 70
+    /// Fill solid where the walls of the layers just above or below sit over this layer's infill
+    /// (sloping walls), so the shell keeps its thickness on a slope.
+    public var ensureVerticalShells: Bool = true
     public var topSurfacePattern: SurfacePattern = .monotonic
     public var bottomSurfacePattern: SurfacePattern = .monotonic
     /// Vase mode: single continuous outer wall with steadily rising Z, no top layers or infill.

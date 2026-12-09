@@ -33,7 +33,7 @@ open build/Build/Products/Release/MacSlice.app
 
 Launch arguments: `--demo` loads a sample cube, `--autoslice` slices on launch.
 
-Run the tests (323 across six suites):
+Run the tests (386 across six suites):
 
 ```bash
 cd Core && swift test
@@ -60,7 +60,7 @@ There is one window and no wizard. Drop an STL, OBJ or 3MF onto the viewport (or
 | --- | --- |
 | Layers | Fixed or adaptive layer height, separate first layer, elephant-foot compensation that keeps thin features and sharp tips |
 | Walls | Any wall count, inner/outer ordering, seam aligned / nearest / rear / random / sharpest corner, painted seams, fuzzy skin, thin walls and gap fill |
-| Infill | Grid, lines, triangles, cubic, gyroid, honeycomb, concentric, with sparse infill laid out from the centre of each model and joined along the walls into long anchored paths; bridge infill for the first solid layer over sparse infill; solid fill fitted to a whole number of lines; monotonic or concentric top surfaces; ironing |
+| Infill | Grid, lines, triangles, cubic, gyroid, honeycomb, concentric, with sparse infill laid out from the centre of each model and joined along the walls into long anchored paths; bridge infill for the first solid layer over sparse infill; solid fill fitted to a whole number of lines; small infill areas filled solid (`process.solidInfillBelowArea`) and solid bands where the walls of nearby layers sit over infill (`process.ensureVerticalShells`); monotonic or concentric top surfaces; ironing |
 | Overhangs | Bridge detection with span-aligned direction, normal supports and tree supports, interface layers, build-plate-only option, painted and volume-based support enforcers / blockers |
 | Adhesion | Skirt, brim, raft |
 | Per object | Filament slot, setting overrides, modifier volumes |
@@ -68,7 +68,7 @@ There is one window and no wizard. Drop an STL, OBJ or 3MF onto the viewport (or
 | Calibration | Temperature, pressure advance, retraction and flow sweeps by height |
 | Modes | Spiral vase |
 | Motion | Retraction, z-hop, retract only when crossing walls, nearest-neighbour path ordering, per-feature speeds and accelerations, volumetric flow limit, minimum layer time and fan control |
-| Output | Marlin, Klipper and RepRapFirmware G-code, optional arc fitting (G2/G3), pressure advance, filament estimate, time estimate from a firmware-style motion planner (Marlin jerk or Klipper corner velocity, start and end G-code included), PrusaSlicer/Cura-style header comments |
+| Output | Marlin, Klipper and RepRapFirmware G-code, optional arc fitting (G2/G3), pressure advance, filament estimate, time estimate from a firmware-style motion planner (Marlin jerk or Klipper corner velocity, start and end G-code included), cooling that caps the fastest moves first on short layers and ramps the fan with layer time, PrusaSlicer/Cura-style header comments |
 | Profiles | 28 printers, 14 filaments, 14 process presets. The Original Prusa MK3S/MK3S+ profile, Prusament PLA/PETG and the three `@MK3S` process presets use the values from Prusa's own PrusaSlicer bundle. Projects and the app's saved settings store each profile as its preset plus the values you changed, so later corrections to a preset reach saved work. |
 
 Speed on an M4 Pro (release build): a 20 mm cube slices in about 10 ms; a 1-million-triangle, 50 MB STL loads, slices and writes 13.7 MB of G-code in about 0.6 s.
@@ -133,10 +133,12 @@ Not implemented:
 
 Known inaccuracies:
 
-- Filament use on the MK3S is within 0.5 % of PrusaSlicer's for a 20 mm cube and a gear, and sparse infill alone is within 3 % for every pattern on the cube, the gear and five test boxes. Parts made of thin pillars or shallow slopes come out lighter (the overhang test 13 %, a torus 11 %): PrusaSlicer fills small infill areas solid and MacSlice fills them sparse.
+- Against PrusaSlicer with Prusa's own MK3S values, filament use is within 0.5 % for a 20 mm cube, a gear, a torus and a twisted vase, and 2 % under for the overhang test, where PrusaSlicer bridges one whole layer and makes another a top surface. Sparse infill alone is within 3 % for every pattern on the cube, the gear and five test boxes.
+- The three `@MK3S` process presets leave small infill areas sparse, as Prusa's profiles do; every other preset fills areas under 70 mm² solid, which is PrusaSlicer's default.
 - Honeycomb cells are centred on the model where PrusaSlicer's are offset.
-- The time estimate counts motion and dwells in the start and end G-code, but not heating, homing or bed levelling. Arcs are timed as the segments stock firmware cuts them into (Marlin 2, Prusa MK3 and Klipper rules); arcs outside the XY plane are timed as chords.
-- With cooling slowdown active, layers are slowed proportionally until they meet the minimum layer time; PrusaSlicer caps the fastest moves instead, so the two give different times for small parts.
+- The time estimate counts motion and dwells in the start and end G-code, but not heating, homing or bed levelling. Arcs are timed as the segments stock firmware cuts them into (Marlin 2, Prusa MK3 and Klipper rules, in every plane the firmware supports).
+- Cooling slowdown follows PrusaSlicer's rule and reproduces its layer times and speeds on PrusaSlicer's own paths. With several filaments on one layer the order they are settled in is MacSlice's own choice, and there is no equivalent of PrusaSlicer's "fan always on" switch: the fan runs at the filament's fan speed on long layers.
+- The solid bands under sloped walls make a large curved part slice more slowly (a 164 mm torus of a million triangles goes from about 0.7 s to about 1.0 s).
 - The Klipper estimate follows Klipper's look-ahead as published and agrees with an independent reference of it, but has not been compared with a real printer; the corner velocity (`printer.squareCornerVelocity`) and the Z and extruder limits in a printer's own `printer.cfg` are what count there.
 
 Things to check before a real print:
@@ -149,7 +151,7 @@ Things to check before a real print:
   - Anycubic Kobra 3 and Elegoo Centauri Carbon use vendor-specific commands; whether their firmware accepts `BED_MESH_CALIBRATE` has not been checked.
   - Ender-3 V3 SE and KE, Kobra 2, Neptune 4 Pro and SV06: MacSlice probes the bed on every print where the vendor profile does not, or probes differently.
   - A stock Voron 2.4 or Trident config has no `[bed_mesh]`; Klipper answers the mesh line with "Unknown command" and carries on.
-- Parts are not kept out of the corner areas some printers cannot print in (Bambu P1S / X1C, Centauri Carbon, Qidi X-Plus 4); only the purge line avoids them.
+- Five printers have parts of the plate that cannot be printed on (Bambu P1S / X1C, Centauri Carbon, Kobra 3, Qidi X-Plus 4), taken from OrcaSlicer's `bed_exclude_area` and editable as `printer.unprintableAreas`. They are drawn hatched on the bed. Auto-arrange, the skirt, the purge line and the wipe tower keep clear of them; a part, brim, raft or support that reaches into one is printed where you put it, with a warning. Travel moves may cross them: the vendor data says nothing about travel.
 - Arc fitting needs firmware support: `ARC_SUPPORT` in Marlin, `[gcode_arcs]` in Klipper. Stock Voron configs do not enable it.
 - A project or settings saved by an earlier build is brought up to the current presets when opened: a value that matches what an earlier build shipped for that preset follows the preset, anything else is kept as your change.
 - Automatic filament changes purge 140 mm³ each (`process.purgeVolume`), which makes the wipe tower the largest part of a small multi-material print; the slicer warns when it is more than half the filament. Manual `M600` swaps only prime 15 mm³ (`process.manualPurgeVolume`) but are estimated at 90 s each (`printer.manualFilamentChangeTime`).

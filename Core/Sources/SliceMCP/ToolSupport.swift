@@ -93,6 +93,10 @@ enum Describe {
             "within_build_volume": model.isWithinBuildVolume(o),
             "triangle_count": o.mesh.triangleCount,
         ]
+        // Only printers with unprintable areas report this (see Describe.printer).
+        if !model.settings.printer.unprintableRects.isEmpty {
+            out["on_unprintable_area"] = model.unprintableArea(under: o) != nil
+        }
         if !o.overrides.isEmpty { out["overrides"] = ObjectProperties.describe(o.overrides) }
         if !o.paint.isEmpty {
             out["painted"] = ["supports": o.paint.hasSupportPaint, "seam": o.paint.hasSeamPaint]
@@ -171,6 +175,8 @@ enum Describe {
             "id": p.id, "name": p.name, "vendor": p.vendor,
             "bed_mm": [JSON.round(p.bedWidth), JSON.round(p.bedDepth), JSON.round(p.maxHeight)],
             "bed_shape": p.bedShape.rawValue,
+            // Parts of the plate that cannot be printed on: [x, y, width, depth] from the front-left corner.
+            "unprintable_areas_mm": p.unprintableRects.map { [JSON.round($0.x), JSON.round($0.y), JSON.round($0.width), JSON.round($0.depth)] },
             "nozzle_mm": JSON.round(p.nozzleDiameter),
             "gcode_flavor": p.flavor.rawValue,
             "heated_bed": p.heatedBed,

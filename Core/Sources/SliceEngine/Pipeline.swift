@@ -27,6 +27,8 @@ struct IslandPlan {
     var outerWalls: [ExtPath] = []
     var innerWalls: [ExtPath] = []
     var groups: [PathGroup] = []
+    /// A point of the island that stands for it when the islands of a layer are put in order: the
+    /// centre of its bounding box.
     var anchor: Vec2
     /// Filament slot that prints this island.
     var tool: Int = 0
@@ -286,6 +288,9 @@ struct SlicePipeline {
                 warnings.append("“\(models[i].name)” floats \(String(format: "%.2f", b.min.z)) mm above the bed.")
             }
         }
+        // Parts of the bed the printer cannot print on (see BedAreaCheck).
+        let areaHits = BedAreaCheck.modelWarnings(models, areas: pr.unprintableRects)
+        warnings.append(contentsOf: areaHits.warnings)
 
         // Parts: models grouped by filament slot and overrides. A plain single-material project is one part.
         let slotCount = settings.filamentSlots.count
@@ -407,11 +412,16 @@ struct SlicePipeline {
         for g in 0..<partCount {
             let gb = UncheckedBox(value: geomsByPart[g])
             let pcfg = cfgs[g]
+            // What each layer's fill area shares with its neighbours, for the vertical shells.
+            let wantsShells = pcfg.p.ensureVerticalShells && !spiral
+                && pcfg.p.infillDensity > 0.01 && pcfg.p.infillDensity < 99.9
+            let commonBox = UncheckedBox(value: wantsShells ? Self.commonFill(geomsByPart[g], cfg: pcfg) : [])
             var surf: [LayerSurfaces] = parallelMap(n) { i in
                 defer { surfCounter.tick() }
                 if cancel() { return LayerSurfaces() }
                 if spiral && i >= pcfg.p.bottomLayers { return LayerSurfaces() }
-                return Self.classify(layer: i, geoms: gb.value, cover: coverBox.value, cfg: pcfg, modifiers: modBox.value)
+                return Self.classify(layer: i, geoms: gb.value, cover: coverBox.value, cfg: pcfg, modifiers: modBox.value,
+                                     commonFill: commonBox.value)
             }
             // The first solid layer over sparse infill is laid across its lines, not onto a surface.
             let sb = UncheckedBox(value: surf)
@@ -507,6 +517,11 @@ struct SlicePipeline {
         if p.raftLayers > 0 && !spiral {
             plans = Raft.apply(to: plans, first: merged[0], support: support[0], cfg: cfg)
         }
+        if !pr.unprintableRects.isEmpty {
+            let placed = models.indices.map { (name: models[$0].name, bounds: meshes[$0].bounds) }
+            warnings.append(contentsOf: BedAreaCheck.growthWarnings(plans: plans, raftLayers: plans.count - n, models: placed,
+                                                                    modelHits: areaHits.hits, cfg: cfg))
+        }
 
         // 6 — ordering, travel, retraction, cooling, statistics
         progress(SliceProgress(stage: "Planning tool paths", fraction: 0.85))
@@ -528,6 +543,7 @@ struct SlicePipeline {
         for i in 0..<layers.count { layers[i].index = i }
         let stats = ToolPlanner.statistics(layers: layers, cfg: cfg)
         warnings.append(contentsOf: MultiMaterial.warnings(layers: layers, stats: stats, settings: settings))
+        warnings.append(contentsOf: BedAreaCheck.startGCodeWarnings(settings: settings, layers: layers, stats: stats))
         progress(SliceProgress(stage: "Done", fraction: 1))
         return SliceResult(layers: layers, stats: stats, settings: settings, warnings: warnings)
     }
@@ -675,7 +691,7 @@ struct SlicePipeline {
     ///   - geoms: this part's geometry per layer.
     ///   - cover: outline of everything printed per layer (all parts), which decides what is exposed.
     static func classify(layer i: Int, geoms: [LayerGeom], cover: [Region], cfg: Cfg,
-                         modifiers: [VolumeSlices] = []) -> LayerSurfaces {
+                         modifiers: [VolumeSlices] = [], commonFill: [Region] = []) -> LayerSurfaces {
         var out = LayerSurfaces()
         let inner = geoms[i].inner
         if inner.isEmpty { return out }
@@ -745,6 +761,19 @@ struct SlicePipeline {
             if let covered {
                 shell = cleaned(inner.subtracting(covered), expand: w)
             }
+            if density > 0.01 {
+                // The interior before any shell is taken out of it.
+                var interior = inner
+                if !out.top.isEmpty { interior = interior.subtracting(out.top) }
+                if !out.bottom.isEmpty { interior = interior.subtracting(out.bottom) }
+                let small = smallInfillAreas(interior, below: p.solidInfillBelowArea)
+                if !small.isEmpty { shell = shell.isEmpty ? small : shell.union(small) }
+                if p.ensureVerticalShells, i < commonFill.count {
+                    let grown = verticalShell(layer: i, common: commonFill[i], cover: cover, interior: interior, shell: shell,
+                                              spacing: cfg.spacing(w, p.layerHeight))
+                    if !grown.isEmpty { shell = grown }
+                }
+            }
             if !shell.isEmpty {
                 out.solid = shell.subtracting(out.top).subtracting(out.bottom)
             }
@@ -777,6 +806,140 @@ struct SlicePipeline {
             out.hollow = out.hollow.isEmpty ? core : out.hollow.union(core)
         }
         return out
+    }
+
+    /// Connected pieces of the interior smaller than `limit` mm²: a sparse pattern has no room to form
+    /// in them, so they are filled solid. The area is that of the fill region inside the walls, taken
+    /// before the top and bottom shells are grown into it, piece by piece.
+    static func smallInfillAreas(_ interior: Region, below limit: Double) -> Region {
+        guard limit > 0, !interior.isEmpty else { return .empty }
+        let islands = buildIslands(interior.polygons(tolerance: 0.005, minArea: 1e-3))
+        if islands.isEmpty { return .empty }
+        var small: [Polygon] = []
+        var kept = 0
+        for isl in islands {
+            if isl.area <= limit {
+                small.append(isl.outer)
+                small.append(contentsOf: isl.holes)
+            } else {
+                kept += 1
+            }
+        }
+        if small.isEmpty { return .empty }
+        return kept == 0 ? interior : Region(polygons: small).intersection(interior)
+    }
+
+    /// For every layer, the fill area it has in common with the layers whose walls count towards its
+    /// shell: one fewer than the top shell's layers above it and one fewer than the bottom shell's
+    /// below. Whatever of a layer's fill area lies outside this has a wall of a neighbour over or
+    /// under it.
+    ///
+    /// Every layer needs the intersection of a window of layers around it. The windows are all the
+    /// same length, so they are put together from intersections running forward and backward
+    /// through blocks of that length: three intersections a layer whatever the shell's thickness,
+    /// and none where the fill area does not change from layer to layer.
+    static func commonFill(_ geoms: [LayerGeom], cfg: Cfg) -> [Region] {
+        let n = geoms.count
+        let above = Swift.max(0, cfg.p.topLayers - 1), below = Swift.max(0, cfg.p.bottomLayers - 1)
+        let w = above + below + 1
+        if n == 0 { return [] }
+        if w == 1 { return geoms.map(\.inner) }
+        func both(_ a: Region, _ b: Region) -> Region {
+            if a.isEmpty || b.isEmpty { return .empty }
+            return a.path == b.path ? a : a.intersection(b)
+        }
+        let gb = UncheckedBox(value: geoms)
+        let blocks = (n + w - 1) / w
+        // Per block: the intersection from its first layer up to each layer, and from each layer to its last.
+        let runs: [(up: [Region], down: [Region])] = parallelMap(blocks) { k in
+            let lo = k * w, hi = Swift.min(n, lo + w)
+            var up = [Region](repeating: .empty, count: hi - lo)
+            var down = up
+            up[0] = gb.value[lo].inner
+            for j in 1..<Swift.max(1, hi - lo) { up[j] = both(up[j - 1], gb.value[lo + j].inner) }
+            down[hi - lo - 1] = gb.value[hi - 1].inner
+            for j in stride(from: hi - lo - 2, through: 0, by: -1) { down[j] = both(gb.value[lo + j].inner, down[j + 1]) }
+            return (up, down)
+        }
+        let rb = UncheckedBox(value: runs)
+        return parallelMap(n) { i in
+            let a = Swift.max(0, i - below), b = Swift.min(n - 1, i + above)
+            let ka = a / w, kb = b / w
+            let runs = rb.value
+            if ka == kb {
+                // A window cut short by the bottom or the top of the part, or one that is a whole block.
+                return a == ka * w ? runs[kb].up[b - kb * w] : runs[ka].down[a - ka * w]
+            }
+            return both(runs[ka].down[a - ka * w], runs[kb].up[b - kb * w])
+        }
+    }
+
+    /// Smallest patch of vertical-shell fill kept inside a part, in line spacings × 1 mm of area.
+    /// PrusaSlicer's own limit is 8, on an outline of the patch that comes out about a fifth larger
+    /// than the one measured here; where its patches start and stop on a twisted, tapering vase puts
+    /// the equivalent between 6.6 and 6.75.
+    static let verticalShellPatch = 6.7
+
+    /// Solid fill that keeps the shell its thickness where the walls slope.
+    ///
+    /// On a slope the walls of one layer do not sit on the walls of the next: within the top shell's
+    /// reach above (and the bottom shell's reach below) some layer has its walls over this layer's
+    /// infill. That part of the interior is made solid, so the stack of walls and solid fill is as
+    /// thick as the shell everywhere. Bands too thin to fill are dropped, gaps too thin for sparse
+    /// infill are closed, and so are small patches well inside the part, which a gentle slope scatters
+    /// along a wall. Returns the whole shell of the layer (`shell` included), or `.empty` when there
+    /// is nothing to add.
+    static func verticalShell(layer i: Int, common: Region, cover: [Region], interior: Region, shell: Region,
+                              spacing: Double) -> Region {
+        if interior.isEmpty { return .empty }
+        let n = cover.count
+        let raw = common.isEmpty ? interior : interior.subtracting(common)
+        if raw.isEmpty || raw.area() < 0.02 { return .empty }
+        let unit = spacing * 1.05
+        // Bands narrower than this are not worth a line.
+        let thin = 0.5 * 0.65 * unit
+        // Gaps narrower than this cannot take sparse infill and join the solid.
+        let gap = 0.5 * 1.2 * unit
+        let overlap = 0.2 * unit
+        let all = shell.isEmpty ? raw : raw.union(shell)
+        let opened = all.offset(-thin)
+        if opened.isEmpty || opened.area() < 1e-4 { return .empty }
+        let regular = opened.offset(thin + gap).offset(-(gap - overlap))
+        if regular.isEmpty { return .empty }
+        // Patch by patch: specks go, and so do patches under a few lines' worth of area that have the
+        // part both under and over them — they are not holding up or closing anything.
+        let speck = unit * 1.5
+        let patch = unit * Self.verticalShellPatch
+        var inside: Region?
+        var keep: [Polygon] = []
+        var dropped = false
+        for isl in buildIslands(regular.polygons(tolerance: 0.005, minArea: 1e-3)) {
+            var drop = isl.area < speck
+            if !drop, isl.area < patch, i > 0, i + 1 < n {
+                if inside == nil { inside = cover[i - 1].intersection(cover[i + 1]) }
+                let piece = Region(polygons: [isl.outer] + isl.holes)
+                // A patch that is part of the shell the layer already has stays.
+                let isShell = !shell.isEmpty && piece.intersection(shell).area() > 0.5 * isl.area
+                if !isShell, let inside {
+                    let outside = piece.subtracting(inside)
+                    drop = outside.isEmpty || outside.area() < 1e-3
+                }
+            }
+            if drop {
+                dropped = true
+            } else {
+                keep.append(isl.outer)
+                keep.append(contentsOf: isl.holes)
+            }
+        }
+        if keep.isEmpty { return .empty }
+        let kept = (dropped ? Region(polygons: keep).intersection(regular) : regular).intersection(interior)
+        if kept.isEmpty { return .empty }
+        if shell.isEmpty { return kept }
+        // Nothing beyond the shell the layer already has: leave that shell exactly as it is.
+        let added = kept.subtracting(shell.offset(overlap + 0.01))
+        if added.isEmpty || added.area() < 0.02 { return .empty }
+        return shell.union(kept)
     }
 
     /// The part of layer `i`'s internal solid fill that has only sparse infill under it, or nothing at
@@ -844,10 +1007,20 @@ struct SlicePipeline {
             break
         case .skirt:
             let base = first.outline.union(support)
+            // The skirt is the slicer's own: where it would cross a part of the bed the printer cannot
+            // print on, that stretch is left out.
+            let areas = cfg.s.printer.unprintableRects
             for k in 0..<Swift.max(0, p.skirtLoops) {
                 let r = base.offset(Swift.max(0.5, p.skirtDistance) + w / 2 + Double(k) * sp, round: true)
                 for loop in outers(r) {
-                    out.append(ExtPath(pts: loop, closed: true, feature: .skirtBrim, width: w, height: height, ePerMM: e, speed: v))
+                    if areas.isEmpty {
+                        out.append(ExtPath(pts: loop, closed: true, feature: .skirtBrim, width: w, height: height, ePerMM: e, speed: v))
+                    } else {
+                        for piece in BedAreaCheck.clipSkirt(loop, width: w, areas: areas) {
+                            out.append(ExtPath(pts: piece.pts, closed: piece.closed, feature: .skirtBrim, width: w, height: height,
+                                               ePerMM: e, speed: v))
+                        }
+                    }
                 }
             }
         case .brim:

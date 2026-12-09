@@ -6,6 +6,11 @@ private struct Cooling {
     var bridgeFan: Double
     var offLayers: Int
     var minLayerTime: Double
+    /// Fan for short layers, the layer time under which the fan starts rising towards it, and the layer
+    /// the fan reaches full strength on. The defaults leave the fan at `fan` on every layer.
+    var maxFan: Double = 0
+    var moreFanBelow: Double = 0
+    var fullFanLayer: Int = 0
 }
 
 private func makeFilament(id: String, name: String, type: String, color: String,
@@ -30,6 +35,9 @@ private func makeFilament(id: String, name: String, type: String, color: String,
     f.bridgeFanSpeed = cooling.bridgeFan
     f.disableFanFirstLayers = cooling.offLayers
     f.minLayerTime = cooling.minLayerTime
+    f.maxFanSpeed = cooling.maxFan
+    f.fanBelowLayerTime = cooling.moreFanBelow
+    f.fullFanSpeedLayer = cooling.fullFanLayer
     f.minPrintSpeed = minPrintSpeed
     f.pressureAdvance = pressureAdvance
     f.retractLengthOverride = retractOverride
@@ -91,12 +99,18 @@ extension ProfileLibrary {
             makeFilament(id: "prusament-pla", name: "Prusament PLA", type: "PLA", color: "#FA6831",
                          density: 1.24, cost: 27.99, nozzle: (215, 215), bed: (60, 60),
                          flow: 0.95, maxVolumetric: 15,
-                         cooling: Cooling(fan: 100, bridgeFan: 100, offLayers: 1, minLayerTime: 12),
+                         // PrusaResearch.ini [filament:*PLA*]: min and max fan 100, more fan below 100 s,
+                         // slowdown below 12 s, fan off for 1 layer and full at layer 4.
+                         cooling: Cooling(fan: 100, bridgeFan: 100, offLayers: 1, minLayerTime: 12,
+                                          maxFan: 100, moreFanBelow: 100, fullFanLayer: 4),
                          minPrintSpeed: 15, pressureAdvance: 0.05),
             makeFilament(id: "prusament-petg", name: "Prusament PETG", type: "PETG", color: "#C8501E",
                          density: 1.27, cost: 29.99, nozzle: (250, 250), bed: (90, 85),
                          flow: 0.95, maxVolumetric: 8,
-                         cooling: Cooling(fan: 50, bridgeFan: 50, offLayers: 3, minLayerTime: 15),
+                         // PrusaResearch.ini [filament:*PET*] over *common*: fan 30 % rising to 50 % for
+                         // layers under 20 s, slowdown below 15 s, fan off for 3 layers and full at layer 5.
+                         cooling: Cooling(fan: 30, bridgeFan: 50, offLayers: 3, minLayerTime: 15,
+                                          maxFan: 50, moreFanBelow: 20, fullFanLayer: 5),
                          minPrintSpeed: 15, retractOverride: 1.0, pressureAdvance: 0.08),
         ]
     }

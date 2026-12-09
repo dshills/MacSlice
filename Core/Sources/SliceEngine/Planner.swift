@@ -82,23 +82,15 @@ struct ToolPlanner {
             }
             // A layer without a filament change still gets its tower layer, printed by the loaded slot.
             if layerChanges == 0 { printTowerShell(&moves, ctx, edges) }
-            // Islands, one filament slot at a time (the loaded one first), nearest first within a slot.
+            // Islands, one filament slot at a time (the loaded one first), each printed whole, in a
+            // short tour within a slot.
             layerFirst = nil
             for t in toolOrder(lp) {
-                var remaining = lp.islands.indices.filter { lp.islands[$0].tool == t }
-                if remaining.isEmpty { continue }
+                let mine = lp.islands.indices.filter { lp.islands[$0].tool == t }
+                if mine.isEmpty { continue }
                 switchTool(to: t, &moves, &ctx, edges)
-                while !remaining.isEmpty {
-                    var bestK = 0
-                    var bestD = Double.infinity
-                    for (k, idx) in remaining.enumerated() {
-                        let d = dist2(pos, lp.islands[idx].anchor)
-                        if d < bestD {
-                            bestD = d
-                            bestK = k
-                        }
-                    }
-                    let island = lp.islands[remaining.remove(at: bestK)]
+                for idx in Self.islandOrder(mine.map { lp.islands[$0].anchor }, from: pos).map({ mine[$0] }) {
+                    let island = lp.islands[idx]
                     var first = true
                     let wallSets: [[ExtPath]] = cfg.p.wallOrder == .innerOuter
                         ? [island.innerWalls, island.outerWalls] : [island.outerWalls, island.innerWalls]
@@ -124,37 +116,28 @@ struct ToolPlanner {
         }
         guard !moves.isEmpty else { return nil }
 
-        // Timing and cooling.
+        // Cooling, then timing.
+        // Each slot's filament has its own cooling needs (see `LayerCooling`). Filament changes take
+        // time too, during which the part cools.
+        let slots = cfg.s.filamentSlots
+        let changes = toolChanges(moves)
+        let changeTime = Double(changes) * toolChangeSeconds
+        let cooled: Double
+        if cfg.p.calibration == .flowTower {
+            // A flow test is about the speeds it sets.
+            cooled = LayerCooling.nominalTime(moves, lengths: LayerCooling.lengths(moves, start: start)) + changeTime
+        } else {
+            cooled = LayerCooling.slowDown(&moves, start: start, slots: slots, idle: changeTime)
+        }
+        // The fan follows the time the layer ends up taking.
+        let fans = slots.map { LayerCooling.fan($0, layer: lp.index, layerTime: cooled) }
+        for k in moves.indices {
+            let fan = fans[Swift.min(Int(moves[k].tool), fans.count - 1)]
+            moves[k].fan = moves[k].feature == .bridge ? fan.bridge : fan.normal
+        }
         var arcFit = ArcFitCache()
         var t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index, arcs: &arcFit)
-        // Each slot's filament has its own cooling needs: the layer honours the longest minimum time
-        // of the filaments on it, and every move its own filament's speed floor. Filament changes
-        // take time too, during which the part cools.
-        let cooling = slotCooling(moves)
-        let changeTime = Double(cooling.changes) * toolChangeSeconds
-        if lp.index >= 1, cooling.minLayerTime > 0, t + changeTime < cooling.minLayerTime, cfg.p.calibration != .flowTower {
-            // Slowing every extrusion by the same ratio lengthens the layer by less than that ratio, because
-            // short segments spend their time accelerating and never reached the old speed anyway. So
-            // repeat until the estimate meets the minimum or every move sits on its speed floor.
-            for _ in 0..<12 where t + changeTime < cooling.minLayerTime * 0.995 {
-                var extrusionTime = 0.0
-                for m in moves where m.feature.isExtrusion { extrusionTime += Double(m.duration) }
-                let other = t - extrusionTime + changeTime
-                let target = cooling.minLayerTime - other
-                guard extrusionTime > 0, target > extrusionTime else { break }
-                let factor = Float(extrusionTime / target)
-                var changed = false
-                for k in 0..<moves.count where moves[k].feature.isExtrusion {
-                    let floorV = cooling.speedFloor[Swift.min(Int(moves[k].tool), cooling.speedFloor.count - 1)]
-                    let slowed = Swift.min(moves[k].feedrate, Swift.max(floorV, moves[k].feedrate * factor))
-                    if slowed < moves[k].feedrate - 0.01 { changed = true }
-                    moves[k].feedrate = slowed
-                }
-                guard changed else { break }
-                t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index, arcs: &arcFit)
-            }
-        }
-        if cooling.changes > 0 {
+        if changes > 0 {
             // The allowance for a filament change sits on the first move the new slot makes.
             // (the purge on the wipe tower when there is one, so the time shows up under that feature).
             for k in 1..<moves.count where moves[k].tool != moves[k - 1].tool {
@@ -167,6 +150,84 @@ struct ToolPlanner {
             t += changeTime
         }
         return SlicedLayer(index: lp.index, z: Float(lp.z), height: Float(lp.height), start: start, moves: moves, duration: Float(t))
+    }
+
+    /// Most islands whose order is improved beyond nearest-first.
+    static let islandTourLimit = 150
+
+    /// The order in which to print the islands of a layer, each whole before the next: a short way
+    /// from `start` through all of them, by the points that stand for them.
+    ///
+    /// Nearest-first alone strands islands: it takes what is close, and ends up crossing the plate
+    /// for the ones it passed by. So that tour is then improved, by turning stretches of it round
+    /// and by moving single islands, for as long as it gets shorter. The tour is open: where it ends
+    /// does not matter, the next layer starts from there.
+    static func islandOrder(_ points: [Vec2], from start: Vec2) -> [Int] {
+        let n = points.count
+        if n <= 1 { return Array(0..<n) }
+        var left = Array(0..<n)
+        var tour: [Int] = []
+        tour.reserveCapacity(n)
+        var at = start
+        while !left.isEmpty {
+            var bestK = 0
+            var bestD = Double.infinity
+            for (k, idx) in left.enumerated() {
+                let d = dist2(at, points[idx])
+                if d < bestD {
+                    bestD = d
+                    bestK = k
+                }
+            }
+            let idx = left.remove(at: bestK)
+            tour.append(idx)
+            at = points[idx]
+        }
+        if n <= 2 || n > islandTourLimit { return tour }
+        // Position −1 is the start, position n is past the end (no cost).
+        func pt(_ k: Int) -> Vec2 { k < 0 ? start : points[tour[k]] }
+        func leg(_ a: Int, _ b: Int) -> Double { b >= n ? 0 : dist(pt(a), pt(b)) }
+        let eps = 1e-9
+        var improved = true
+        var rounds = 0
+        while improved && rounds < 50 {
+            improved = false
+            rounds += 1
+            // Turn the stretch i...j round.
+            for i in 0..<(n - 1) {
+                for j in (i + 1)..<n {
+                    let before = leg(i - 1, i) + leg(j, j + 1)
+                    let after = dist(pt(i - 1), pt(j)) + (j + 1 >= n ? 0 : dist(pt(i), pt(j + 1)))
+                    if after < before - eps {
+                        tour[i...j].reverse()
+                        improved = true
+                    }
+                }
+            }
+            // Move one island to another place.
+            var i = 0
+            while i < n {
+                let removed = leg(i - 1, i) + leg(i, i + 1) - (i + 1 >= n ? 0 : dist(pt(i - 1), pt(i + 1)))
+                var bestGain = eps
+                var bestAt = -1
+                // Insert between positions k − 1 and k of the tour without island i.
+                for k in 0...n where k != i && k != i + 1 {
+                    let added = dist(pt(k - 1), pt(i)) + (k >= n ? 0 : dist(pt(i), pt(k)) - dist(pt(k - 1), pt(k)))
+                    if removed - added > bestGain {
+                        bestGain = removed - added
+                        bestAt = k
+                    }
+                }
+                if bestAt >= 0 {
+                    let idx = tour.remove(at: i)
+                    tour.insert(idx, at: bestAt > i ? bestAt - 1 : bestAt)
+                    improved = true
+                } else {
+                    i += 1
+                }
+            }
+        }
+        return tour
     }
 
     /// Slots used on this layer, in printing order: the order `prepare` planned for the whole print,
@@ -300,7 +361,9 @@ struct ToolPlanner {
         filament(slot).retractLengthOverride ?? cfg.s.printer.retractLength
     }
 
-    /// Fan speeds for the slot that is printing.
+    /// Fan speeds for the slot that is printing, as moves are laid down. Provisional: once the layer
+    /// is complete its cooling pass sets the fan of every move from the time the layer takes
+    /// (`LayerCooling.fan`).
     private func applyFilament(to ctx: inout LayerCtx) {
         let fil = filament(tool)
         let fanOn = ctx.index >= fil.disableFanFirstLayers
@@ -344,22 +407,11 @@ struct ToolPlanner {
         return (b.flowRatio / (b.diameter * b.diameter)) / (a.flowRatio / (a.diameter * a.diameter))
     }
 
-    private struct SlotCooling {
-        var minLayerTime: Double
-        var speedFloor: [Float]
-        var changes: Int
-    }
-
-    private func slotCooling(_ moves: [ToolMove]) -> SlotCooling {
-        let slots = cfg.s.filamentSlots
-        var out = SlotCooling(minLayerTime: 0, speedFloor: slots.map { Float(Swift.max(1, $0.minPrintSpeed)) }, changes: 0)
-        var seen: UInt8? = nil
-        for m in moves where m.tool != seen {
-            if seen != nil { out.changes += 1 }
-            seen = m.tool
-            out.minLayerTime = Swift.max(out.minLayerTime, slots[Swift.min(Int(m.tool), slots.count - 1)].minLayerTime)
-        }
-        return out
+    /// Filament changes among the moves of a layer.
+    private func toolChanges(_ moves: [ToolMove]) -> Int {
+        var n = 0
+        for k in moves.indices.dropFirst() where moves[k].tool != moves[k - 1].tool { n += 1 }
+        return n
     }
 
     /// Changes filament slot. The old filament is parked retracted; with a purge tower the nozzle goes

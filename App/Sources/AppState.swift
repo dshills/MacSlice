@@ -260,6 +260,15 @@ final class AppState: ObservableObject {
             && b.max.z <= Float(p.maxHeight) + tol
     }
 
+    /// The part of the bed the printer cannot print on that the object stands over, if any
+    /// (`PrinterProfile.unprintableAreas`). Helper volumes are never printed and never count.
+    func unprintableArea(under object: SceneObject) -> BedRect? {
+        guard object.role.isPrinted else { return nil }
+        let areas = project.settings.printer.unprintableRects
+        guard !areas.isEmpty else { return nil }
+        return object.firstAreaUnderFootprint(areas, bounds: worldBounds(of: object))
+    }
+
     // MARK: - Document editing
 
     /// Applies a mutation to the document with undo registration and all downstream refreshes.
@@ -375,7 +384,7 @@ final class AppState: ObservableObject {
     private func syncBed() {
         let p = project.settings.printer
         viewport.setBed(BedConfig(width: Float(p.bedWidth), depth: Float(p.bedDepth), height: Float(p.maxHeight),
-                                  isCircular: p.bedShape == .circular))
+                                  isCircular: p.bedShape == .circular, unprintable: p.unprintableRects))
     }
 
     private func syncOverhangs() {
@@ -394,7 +403,8 @@ final class AppState: ObservableObject {
                              : HexColor.linear(displayColorHex(for: o), fallback: filament),
                          isSelected: selection.contains(o.id),
                          // Helper volumes are not printed, so they may reach outside the build volume.
-                         isOutOfBounds: o.role.isPrinted && !isInsideBuildVolume(o),
+                         // An object standing on a part of the bed that cannot be printed on is flagged the same way.
+                         isOutOfBounds: o.role.isPrinted && (!isInsideBuildVolume(o) || unprintableArea(under: o) != nil),
                          role: o.role, paint: o.paint)
         }
         viewport.setToolColors(project.settings.filamentSlots.map { HexColor.linear($0.colorHex) })

@@ -119,6 +119,9 @@ enum SupportGenerator {
 enum PathBuilder {
     /// Gap left between the threads of bridge infill, in mm, on top of the nozzle width.
     static let bridgeInfillGap = 0.05
+    /// Internal solid bands up to this many line spacings wide are filled with a single line of their
+    /// own width; wider ones take zig-zag rows.
+    static let thinSolidWidths = 1.6
 
     /// Walls and fills of one part on one layer, grouped by island.
     /// - Parameters:
@@ -137,7 +140,7 @@ enum PathBuilder {
         guard !g.outline.isEmpty else { return [] }
 
         let islands = g.islands
-        var out = islands.map { IslandPlan(anchor: $0.outer[0], tool: cfg.tool, seam: p.seamPosition) }
+        var out = islands.map { IslandPlan(anchor: ($0.boundsMin + $0.boundsMax) * 0.5, tool: cfg.tool, seam: p.seamPosition) }
         guard !islands.isEmpty else { return [] }
 
         func islandIndex(_ pt: Vec2) -> Int {
@@ -192,16 +195,19 @@ enum PathBuilder {
             var lines: [[Vec2]]
             var width: Double
             var ePerMM: Double
+            /// The lines are loops (first point not repeated): the planner picks where to start them.
+            var closed = false
         }
         /// Adds the runs as one group per island, so the planner orders them together.
         func addRuns(_ runs: [Run], closed: Bool = false, feature: FeatureType, ordered: Bool) {
             var buckets = [[ExtPath]](repeating: [], count: islands.count)
             for run in runs {
                 let v = cfg.speed(feature, layer: i, width: run.width, height: h)
-                for l in run.lines where l.count >= 2 {
-                    let probe = closed ? l[0] : (l[0] + l[1]) * 0.5
+                let loops = closed || run.closed
+                for l in run.lines where l.count >= (loops ? 3 : 2) {
+                    let probe = loops ? l[0] : (l[0] + l[1]) * 0.5
                     buckets[islands.count == 1 ? 0 : islandIndex(probe)].append(
-                        ExtPath(pts: l, closed: closed, feature: feature, width: run.width, height: h,
+                        ExtPath(pts: l, closed: loops, feature: feature, width: run.width, height: h,
                                 ePerMM: run.ePerMM, speed: v))
                 }
             }
@@ -258,6 +264,44 @@ enum PathBuilder {
                 runs.append(Run(lines: Fill.solid(polygons: polys, lanes: lanePolys, angle: angle, spacing: fit.spacing,
                                                   phase: fit.phase, monotonic: monotonic),
                                 width: width, ePerMM: cfg.ePerMM(width, h)))
+            }
+            return runs
+        }
+        /// Internal solid fill. An area wide enough for zig-zag rows gets them. A band too thin for a
+        /// row and its turns — the strip of solid that follows a sloping wall, mostly — would be left
+        /// nearly empty by them, so it gets one line down its middle instead, as wide as the band is
+        /// there and carrying exactly the band's volume.
+        func internalSolidRuns(_ r: Region, angle: Double) -> [Run] {
+            let thinLimit = Self.thinSolidWidths * solidSpacing
+            var wide: [Polygon] = []
+            var runs: [Run] = []
+            for area in buildIslands(r.polygons(minArea: 0.05)) {
+                let polys = [area.outer] + area.holes
+                let perimeter = polys.reduce(0.0) { $0 + closedLength($1) }
+                // Mean width of the area: twice its area over its outline. Compact areas are left alone.
+                if 2 * area.area >= 3 * solidSpacing * perimeter {
+                    wide.append(contentsOf: polys)
+                    continue
+                }
+                let region = Region(polygons: polys)
+                let found = GapFill.lines(band: GapFill.contours(of: region, halfBead: 0, halfSpacing: 0),
+                                          widthAdd: solidW - solidSpacing, minFree: 0.12, maxFree: thinLimit,
+                                          minWidth: 0, minLength: 1.0, trimOpenEnds: true, wantCover: true)
+                if found.lines.isEmpty {
+                    wide.append(contentsOf: polys)
+                    continue
+                }
+                for l in found.lines where l.pts.count >= 2 {
+                    // A band that runs all the way round is a loop: it can start wherever the nozzle is.
+                    let loop = l.closed && l.pts.count >= 3
+                    runs.append(Run(lines: [l.closed && !loop ? l.pts + [l.pts[0]] : l.pts], width: l.width,
+                                    ePerMM: cfg.ePerMM(l.width, h), closed: loop))
+                }
+                let rest = found.cover.isEmpty ? region : region.subtracting(found.cover)
+                if !rest.isEmpty, rest.area() > 0.05 { runs.append(contentsOf: solidRuns(rest, angle: angle, monotonic: false)) }
+            }
+            if !wide.isEmpty {
+                runs.append(contentsOf: solidRuns(Region(polygons: wide), angle: angle, monotonic: false))
             }
             return runs
         }
@@ -396,7 +440,7 @@ enum PathBuilder {
             addSparse(sparseLines(zone.region, density: zone.density, pattern: zone.pattern), pattern: zone.pattern)
         }
         if !s.solid.isEmpty {
-            addRuns(solidRuns(s.solid, angle: solidAngle, monotonic: false), feature: .solidInfill, ordered: false)
+            addRuns(internalSolidRuns(s.solid, angle: solidAngle), feature: .solidInfill, ordered: false)
         }
         if !s.bridge.isEmpty {
             // Solid fill over sparse infill: free-hanging threads, like a bridge over air, laid at the

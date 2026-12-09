@@ -163,7 +163,9 @@ final class TimeEstimateTests: XCTestCase {
     }
 
     func testMinimumLayerTimeIsMet() throws {
-        // A 20 mm cube prints a layer in about 10 s; Prusament PLA asks for 12 s.
+        // A 20 mm cube prints a layer in about 10 s; Prusament PLA asks for 12 s. The minimum is measured
+        // as path length over speed (see `LayerCooling`); the printer needs its acceleration time on
+        // top, so a slowed layer lasts a little longer than the minimum, never less.
         var model = ProjectModel(settings: mk3sSettings())
         model.addMesh(Primitives.make(id: "cube")!, name: "cube")
         let r = try SliceEngine.slice(objects: model.objects, settings: model.settings)
@@ -173,8 +175,8 @@ final class TimeEstimateTests: XCTestCase {
         for layer in r.layers.dropFirst() {
             let floor = Float(model.settings.filament.minPrintSpeed)
             let atFloor = layer.moves.allSatisfy { !$0.feature.isExtrusion || $0.feedrate <= floor + 0.01 }
-            if !atFloor { XCTAssertGreaterThanOrEqual(Double(layer.duration), minTime * 0.99, "layer \(layer.index)") }
-            if Double(layer.duration) < minTime * 1.02 { cooled += 1 }
+            if !atFloor { XCTAssertGreaterThanOrEqual(Double(layer.duration), minTime, "layer \(layer.index)") }
+            if Double(layer.duration) < minTime * 1.1 { cooled += 1 }
         }
         XCTAssertGreaterThan(cooled, r.layers.count / 2)
         // Slowed layers land on the minimum, not far beyond it.
@@ -614,10 +616,129 @@ final class TimeEstimateTests: XCTestCase {
         let kq = times(chords(from: SIMD2(10, 0), centre: SIMD2(0, 0), sweep: Double.pi / 2, count: 15, z: 2, e: 1, feed: 10, accel: 5000),
                        limits: Self.klipper)
         XCTAssertEqual(k.seconds, kq.total, accuracy: 1e-5)
-        // In another plane an arc is still timed as its chord.
-        let xz = gcodeSeconds("G18\nG92 X10 Y0\nG3 X0 Y10 I-10 J0 F600")
-        XCTAssertEqual(xz.arcCount, 0)
-        XCTAssertEqual(xz.seconds, gcodeSeconds("G92 X10 Y0\nG1 X0 Y10 F600").seconds, accuracy: 1e-6)
+    }
+
+    /// The chords of an arc that turns in the axes `p`, `q` (0 = X, 1 = Y, 2 = Z) and travels `along`
+    /// mm on the third, `l`: what the firmware queues for an arc outside the XY plane.
+    func planeChords(from a: SIMD2<Double>, centre c: SIMD2<Double>, sweep: Double, count: Int,
+                     axes: (p: Int, q: Int, l: Int), along: Float = 0, feed: Float, accel: Float) -> [MotionBlock] {
+        var out: [MotionBlock] = []
+        var from = a
+        let r = a - c
+        for i in 1...count {
+            let t = sweep * Double(i) / Double(count)
+            let point = c + SIMD2(r.x * cos(t) - r.y * sin(t), r.x * sin(t) + r.y * cos(t))
+            var d = SIMD3<Float>(0, 0, 0)
+            d[axes.p] = Float(point.x - from.x)
+            d[axes.q] = Float(point.y - from.y)
+            d[axes.l] = along / Float(count)
+            out.append(block(d.x, d.y, d.z, feed: feed, accel: accel))
+            from = point
+        }
+        return out
+    }
+
+    func testArcsInTheOtherPlanesOnKlipper() {
+        // Klipper has G17, G18 and G19 whenever it has arcs at all. A quarter turn of radius 10 in each
+        // plane at 10 mm/s is 15.708 mm of arc, cut into 15 segments.
+        let quarter = 5 * Double.pi
+        let chordSum = 15 * 2 * 10 * sin(Double.pi / 60)
+
+        // G18: X and Z, centre from I and K. G3 turns from +X towards +Z.
+        let xz = gcodeSeconds("G18\nG92 X10 Y0 Z0\nG3 X0 Z10 I-10 K0 F600", limits: Self.klipper, accel: 5000)
+        XCTAssertEqual(xz.arcCount, 1)
+        XCTAssertEqual(xz.arcLength, quarter, accuracy: 1e-4)
+        XCTAssertEqual(xz.position, SIMD3(0, 0, 10))
+        let xzQueued = times(planeChords(from: SIMD2(10, 0), centre: SIMD2(0, 0), sweep: Double.pi / 2, count: 15,
+                                         axes: (0, 2, 1), feed: 10, accel: 5000), limits: Self.klipper)
+        XCTAssertEqual(xz.seconds, xzQueued.total, accuracy: 1e-5)
+        // By hand: the chords add up to 15.701 mm; at 10 mm/s that is 1.570 s, plus the start and the
+        // stop (the Z axis accelerates at 500 mm/s², so each costs about 0.01 s).
+        XCTAssertGreaterThan(xz.seconds, chordSum / 10)
+        XCTAssertLessThan(xz.seconds, chordSum / 10 + 0.05)
+        // Its chord is 14.142 mm: 10 % shorter.
+        XCTAssertGreaterThan(xz.seconds, 1.08 * gcodeSeconds("G92 X10 Y0 Z0\nG1 X0 Z10 F600", limits: Self.klipper, accel: 5000).seconds)
+
+        // G19: Y and Z, centre from J and K.
+        let yz = gcodeSeconds("G19\nG92 X0 Y10 Z0\nG3 Y0 Z10 J-10 K0 F600", limits: Self.klipper, accel: 5000)
+        XCTAssertEqual(yz.arcLength, quarter, accuracy: 1e-4)
+        XCTAssertEqual(yz.position, SIMD3(0, 0, 10))
+        // X and Y have the same limits, so it takes exactly as long as the G18 one.
+        XCTAssertEqual(yz.seconds, xz.seconds, accuracy: 1e-5)
+
+        // The third axis travels evenly: a G19 arc that also moves 6 mm along X. Klipper counts that
+        // travel in the length it cuts up: hypot(15.708, 6) = 16.81 mm, 16 segments.
+        let helix = gcodeSeconds("G19\nG92 X0 Y10 Z0\nG3 X6 Y0 Z10 J-10 K0 F600", limits: Self.klipper, accel: 5000)
+        XCTAssertEqual(helix.position, SIMD3(6, 0, 10))
+        let helixQueued = times(planeChords(from: SIMD2(10, 0), centre: SIMD2(0, 0), sweep: Double.pi / 2, count: 16,
+                                            axes: (1, 2, 0), along: 6, feed: 10, accel: 5000), limits: Self.klipper)
+        XCTAssertEqual(helix.seconds, helixQueued.total, accuracy: 1e-5)
+        XCTAssertGreaterThan(helix.seconds, 16.8 / 10)
+
+        // Back in G17 an arc turns in XY again and reads I and J.
+        let back = gcodeSeconds("G18\nG92 X10 Y0 Z0\nG3 X0 Z10 I-10 K0 F600\nG4 P1\nG17\nG92 X10 Y0 Z0\nG3 X0 Y10 I-10 J0",
+                                limits: Self.klipper, accel: 5000)
+        let flat = gcodeSeconds("G92 X10 Y0\nG3 X0 Y10 I-10 J0 F600", limits: Self.klipper, accel: 5000)
+        XCTAssertEqual(back.arcCount, 2)
+        XCTAssertEqual(back.position, SIMD3(0, 10, 0))
+        XCTAssertEqual(back.seconds, xz.seconds + 0.001 + flat.seconds, accuracy: 1e-5)
+    }
+
+    func testDirectionOfAG18ArcDependsOnTheFirmware() {
+        // From (X10, Z0) to (X0, Z10) about the origin, as G2.
+        let text = "G18\nG92 X10 Y0 Z0\nG2 X0 Z10 I-10 K0 F600"
+        // Klipper reads the plane as (X, Z) and turns G2 the same way it does in XY: clockwise from +X
+        // to +Z is the long way round, three quarters of the circle.
+        let klipper = gcodeSeconds(text, limits: Self.klipper, accel: 5000)
+        XCTAssertEqual(klipper.arcLength, 15 * Double.pi, accuracy: 1e-4)
+        // Marlin built with CNC_WORKSPACE_PLANES reads it as (Z, X), the CNC convention: there +X to +Z
+        // is clockwise, a quarter turn. So the same line is three times as long on Klipper.
+        var marlin = GCodeMotion(limits: Self.mk3s, accel: 1000)
+        marlin.marlinWorkspacePlanes = true
+        marlin.run(text)
+        marlin.finish()
+        XCTAssertEqual(marlin.arcCount, 1)
+        XCTAssertEqual(marlin.arcLength, 5 * Double.pi, accuracy: 1e-4)
+        XCTAssertEqual(marlin.position, SIMD3(0, 0, 10))
+        // 18 segments in Z and X, the centre taken from K (along Z) and I (along X).
+        let queued = times(planeChords(from: SIMD2(0, 10), centre: SIMD2(0, 0), sweep: -Double.pi / 2, count: 18,
+                                       axes: (2, 0, 1), feed: 10, accel: 1000))
+        XCTAssertEqual(marlin.seconds, queued.total, accuracy: 1e-5)
+        // G3 is the mirror image on both.
+        let g3 = "G18\nG92 X10 Y0 Z0\nG3 X0 Z10 I-10 K0 F600"
+        XCTAssertEqual(gcodeSeconds(g3, limits: Self.klipper, accel: 5000).arcLength, 5 * Double.pi, accuracy: 1e-4)
+        var marlin3 = GCodeMotion(limits: Self.mk3s, accel: 1000)
+        marlin3.marlinWorkspacePlanes = true
+        marlin3.run(g3)
+        marlin3.finish()
+        XCTAssertEqual(marlin3.arcLength, 15 * Double.pi, accuracy: 1e-4)
+        // In G19 the two agree: (Y, Z) on both.
+        let g19 = "G19\nG92 X0 Y10 Z0\nG2 Y0 Z10 J-10 K0 F600"
+        var marlin19 = GCodeMotion(limits: Self.mk3s, accel: 1000)
+        marlin19.marlinWorkspacePlanes = true
+        marlin19.run(g19)
+        marlin19.finish()
+        XCTAssertEqual(marlin19.arcLength, 15 * Double.pi, accuracy: 1e-4)
+        XCTAssertEqual(gcodeSeconds(g19, limits: Self.klipper, accel: 5000).arcLength, 15 * Double.pi, accuracy: 1e-4)
+    }
+
+    func testStockMarlinHasNoOtherPlanes() {
+        // Stock Marlin and the Prusa MK3 firmware have no G18 / G19: the line is an unknown command and
+        // the arc after it turns in XY from I and J as always.
+        let plain = gcodeSeconds("G92 X10 Y0\nG3 X0 Y10 I-10 J0 F600")
+        for plane in ["G18", "G19"] {
+            let g = gcodeSeconds("\(plane)\nG92 X10 Y0\nG3 X0 Y10 I-10 J0 F600")
+            XCTAssertEqual(g.arcCount, 1, plane)
+            XCTAssertEqual(g.arcLength, 5 * Double.pi, accuracy: 1e-4, plane)
+            XCTAssertEqual(g.position, SIMD3(0, 10, 0), plane)
+            XCTAssertEqual(g.seconds, plain.seconds, accuracy: 1e-6, plane)
+        }
+        var prusa = GCodeMotion(limits: Self.mk3s, accel: 1000)
+        prusa.arcs = .prusaMK3Stock
+        prusa.run("G18\nG92 X10 Y0\nG3 X0 Y10 I-10 J0 K5 F600")
+        prusa.finish()
+        XCTAssertEqual(prusa.arcLength, 5 * Double.pi, accuracy: 1e-4)
+        XCTAssertEqual(prusa.position, SIMD3(0, 10, 0))
     }
 
     func testArcFittedEstimateDescribesTheArcsThatAreWritten() throws {

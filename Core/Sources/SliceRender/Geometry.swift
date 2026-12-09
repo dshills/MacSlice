@@ -335,6 +335,57 @@ enum HelperGeometry {
         return out
     }
 
+    /// The unprintable parts of the bed as a triangle list lying just above the plate: a tint over
+    /// each rectangle, diagonal stripes across it and a border around it.
+    static func unprintableAreas(bed: BedConfig, fill: SIMD4<Float>, line: SIMD4<Float>) -> [ColorVertex] {
+        var out: [ColorVertex] = []
+        let z: Float = -0.012
+        typealias P = SIMD2<Float>
+        func fan(_ poly: [P], _ color: SIMD4<Float>, _ z: Float) {
+            guard poly.count >= 3 else { return }
+            for i in 1..<(poly.count - 1) {
+                out.append(ColorVertex(Vec3(poly[0].x, poly[0].y, z), color))
+                out.append(ColorVertex(Vec3(poly[i].x, poly[i].y, z), color))
+                out.append(ColorVertex(Vec3(poly[i + 1].x, poly[i + 1].y, z), color))
+            }
+        }
+        /// Keeps the part of a convex polygon where `n·p >= c`.
+        func clip(_ poly: [P], _ n: P, _ c: Float) -> [P] {
+            var res: [P] = []
+            for i in 0..<poly.count {
+                let a = poly[i], b = poly[(i + 1) % poly.count]
+                let da = simd_dot(n, a) - c, db = simd_dot(n, b) - c
+                if da >= 0 { res.append(a) }
+                if (da > 0 && db < 0) || (da < 0 && db > 0) { res.append(a + (b - a) * (da / (da - db))) }
+            }
+            return res
+        }
+        for r in bed.unprintable {
+            let x0 = Float(r.minX), y0 = Float(r.minY), x1 = Float(r.maxX), y1 = Float(r.maxY)
+            guard x1 > x0, y1 > y0 else { continue }
+            let rect: [P] = [P(x0, y0), P(x1, y0), P(x1, y1), P(x0, y1)]
+            fan(rect, fill, z)
+            // Stripes along x − y = c, every 4 mm, 1 mm wide (narrower on a thin strip).
+            let small = Swift.min(x1 - x0, y1 - y0)
+            let spacing: Float = small < 6 ? 3 : 4
+            let half: Float = small < 6 ? 0.4 : 0.5
+            let reach = half * Float(2).squareRoot()      // half-width measured along c
+            var c = ((x0 - y1) / spacing).rounded(.down) * spacing
+            while c <= x1 - y0 {
+                let band = clip(clip(rect, P(1, -1), c - reach), P(-1, 1), -(c + reach))
+                fan(band, line, z + 0.002)
+                c += spacing
+            }
+            // Border, drawn inside the rectangle.
+            let t = Swift.min(half * 1.2, small / 2)
+            fan([P(x0, y0), P(x1, y0), P(x1, y0 + t), P(x0, y0 + t)], line, z + 0.004)
+            fan([P(x0, y1 - t), P(x1, y1 - t), P(x1, y1), P(x0, y1)], line, z + 0.004)
+            fan([P(x0, y0 + t), P(x0 + t, y0 + t), P(x0 + t, y1 - t), P(x0, y1 - t)], line, z + 0.004)
+            fan([P(x1 - t, y0 + t), P(x1, y0 + t), P(x1, y1 - t), P(x1 - t, y1 - t)], line, z + 0.004)
+        }
+        return out
+    }
+
     /// Build-volume outline as a line list.
     static func volumeLines(bed: BedConfig, color: SIMD4<Float>) -> [ColorVertex] {
         var out: [ColorVertex] = []

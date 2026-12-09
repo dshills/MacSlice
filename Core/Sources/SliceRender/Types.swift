@@ -102,11 +102,14 @@ public struct BedConfig: Sendable, Equatable {
     public var depth: Float
     public var height: Float
     public var isCircular: Bool
-    public init(width: Float, depth: Float, height: Float, isCircular: Bool = false) {
+    /// Parts of the plate the printer cannot print on, drawn hatched on the bed.
+    public var unprintable: [BedRect]
+    public init(width: Float, depth: Float, height: Float, isCircular: Bool = false, unprintable: [BedRect] = []) {
         self.width = width
         self.depth = depth
         self.height = height
         self.isCircular = isCircular
+        self.unprintable = unprintable
     }
 }
 

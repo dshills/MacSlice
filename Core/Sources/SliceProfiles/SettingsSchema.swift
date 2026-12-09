@@ -185,6 +185,11 @@ private func buildEntries() -> [Entry] {
              "Direction of infill and solid fill lines relative to the X axis. 45° spreads load evenly across both machine axes.")
     b.number("infillOverlap", \.process.infillOverlap, "Infill / wall overlap", unit: "%", 0...60, step: 1, advanced: true,
              "How far infill extends into the innermost wall, as a percentage of line width. More overlap bonds infill to walls more strongly.")
+    b.number("solidInfillBelowArea", \.process.solidInfillBelowArea, "Solid infill below area", unit: "mm²", 0...1000,
+             step: 5, advanced: true,
+             "Infill regions smaller than this are filled solid, because a sparse pattern has no room to form in them. 0 turns this off.")
+    b.toggle("ensureVerticalShells", \.process.ensureVerticalShells, "Ensure vertical shell thickness", advanced: true,
+             "Adds solid fill under and over sloping walls, where the walls of neighbouring layers no longer line up, so the shell stays as thick on a slope as on a vertical face.")
     b.choice("topSurfacePattern", \.process.topSurfacePattern, "Top surface pattern", advanced: true,
              "Monotonic prints every line in the same direction for an even sheen; concentric follows the outline of the surface.") {
         (v: SurfacePattern) in
@@ -361,14 +366,21 @@ private func buildEntries() -> [Entry] {
     b.section(.filament, "Cooling")
     b.number("fanSpeed", \.filament.fanSpeed, "Fan speed", unit: "%", 0...100, step: 5,
              "Part-cooling fan speed for normal printing. PLA wants full cooling; ABS and ASA want very little to avoid warping and weak layers.")
+    b.number("maxFanSpeed", \.filament.maxFanSpeed, "Fan speed for short layers", unit: "%", 0...100, step: 5, advanced: true,
+             "Fan speed for layers that print faster than the minimum layer time. A value below Fan speed leaves the fan at Fan speed on every layer.")
+    b.number("fanBelowLayerTime", \.filament.fanBelowLayerTime, "More fan below layer time", unit: "s", 0...300, step: 1,
+             advanced: true,
+             "Layers shorter than this get more fan: it rises from Fan speed to the short-layer speed as the layer time falls to the minimum layer time. 0 gives only layers under the minimum more fan.")
     b.number("bridgeFanSpeed", \.filament.bridgeFanSpeed, "Bridge fan speed", unit: "%", 0...100, step: 5, advanced: true,
              "Fan speed while printing bridges. Extra cooling helps bridges set before they sag.")
     b.integer("disableFanFirstLayers", \.filament.disableFanFirstLayers, "Fan off for first layers", 0...20, advanced: true,
               "The fan stays off for this many layers so the first layers stay warm and bond to the bed.")
+    b.integer("fullFanSpeedLayer", \.filament.fullFanSpeedLayer, "Full fan at layer", 0...50, advanced: true,
+              "The fan grows evenly from the first layer it runs on to full strength at this layer. 0 switches it on at full strength.")
     b.number("minLayerTime", \.filament.minLayerTime, "Minimum layer time", unit: "s", 0...120, step: 1, advanced: true,
-             "Layers that would finish faster than this are slowed down so the plastic underneath has time to cool. Matters most on small parts.")
+             "Layers that would finish faster than this are slowed down so the plastic underneath has time to cool: the fastest moves are capped first, bridges never. Measured as path length over speed, so the printer takes a little longer. Matters most on small parts.")
     b.number("minPrintSpeed", \.filament.minPrintSpeed, "Minimum print speed", unit: "mm/s", 1...100, step: 1, advanced: true,
-             "Slowest speed the minimum layer time is allowed to slow a layer down to.")
+             "Slowest speed the minimum layer time is allowed to slow a move down to. A layer that is still too short at this speed stays short.")
 
     b.section(.filament, "Flow")
     b.number("flowRatio", \.filament.flowRatio, "Flow ratio", 0.5...1.5, step: 0.01, advanced: true,
@@ -400,6 +412,8 @@ private func buildEntries() -> [Entry] {
     }
     b.toggle("originAtCenter", \.printer.originAtCenter, "Origin at bed centre", advanced: true,
              "Turn on when the printer's X0 Y0 is the middle of the bed (delta printers and a few others) rather than the front-left corner.")
+    b.text("unprintableAreas", \.printer.unprintableAreas, "Unprintable areas", advanced: true,
+           "Parts of the plate the printer cannot print on, such as a purge chute or cutter corner. Rectangles separated by semicolons, each as x, y, width, depth in mm from the front-left corner of the bed: for example 0,0,18,28. Leave empty when the whole plate can be used. Objects are arranged clear of these areas, the skirt, purge line and wipe tower avoid them, and a part, brim, raft or support that reaches into one gives a warning.")
     b.number("nozzleDiameter", \.printer.nozzleDiameter, "Nozzle diameter", unit: "mm", 0.1...2, step: 0.05,
              "Diameter of the installed nozzle. Automatic line widths and the sensible layer height range follow from it.")
     b.choice("flavor", \.printer.flavor, "G-code flavor",

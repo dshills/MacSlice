@@ -106,6 +106,9 @@ final class MetalRenderer {
     private var volumeBuffer: MTLBuffer?
     private var volumeCount = 0
     private var volumeKey: (BedConfig, Bool)?
+    private var areasBuffer: MTLBuffer?
+    private var areasCount = 0
+    private var areasKey: BedConfig?
 
     private struct MeshGPU {
         let mesh: Mesh
@@ -543,7 +546,31 @@ final class MetalRenderer {
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         }
 
-        if !below { drawBed() }
+        // The parts of the plate the printer cannot print on, in the red of an object that is out of
+        // bounds: tinted and striped, lying on the plate under everything else.
+        func drawUnprintableAreas() {
+            if areasKey == nil || areasKey! != scene.bed {
+                let fill = srgbToLinear(SIMD3(0.78, 0.05, 0.04))
+                let line = srgbToLinear(SIMD3(0.95, 0.30, 0.22))
+                let verts = HelperGeometry.unprintableAreas(bed: scene.bed, fill: SIMD4(fill.x, fill.y, fill.z, 0.34),
+                                                            line: SIMD4(line.x, line.y, line.z, 0.85))
+                areasBuffer = verts.isEmpty ? nil : device.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<ColorVertex>.stride,
+                                                                      options: .storageModeShared)
+                areasCount = verts.count
+                areasKey = scene.bed
+            }
+            guard let vb = areasBuffer, areasCount > 0 else { return }
+            enc.setRenderPipelineState(colorPipeline)
+            enc.setDepthStencilState(dsNoWrite)
+            bind(enc, identityObj, index: 2)
+            enc.setVertexBuffer(vb, offset: 0, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: areasCount)
+        }
+
+        if !below {
+            drawBed()
+            drawUnprintableAreas()
+        }
 
         if showObjects && !below && !scene.objects.isEmpty {
             enc.setRenderPipelineState(shadowPipeline)
@@ -631,7 +658,10 @@ final class MetalRenderer {
             }
         }
 
-        if below { drawBed() }
+        if below {
+            drawBed()
+            drawUnprintableAreas()
+        }
 
         // build volume wireframe
         if volumeKey == nil || volumeKey! != (scene.bed, scene.isDark) {

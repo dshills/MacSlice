@@ -153,8 +153,9 @@ final class PrinterSourceTests: XCTestCase {
             }
             XCTAssertEqual(extruding, 2, id)
         }
-        // The line still fits on the plate where it had to move.
-        XCTAssertTrue(try printer("bambu-p1s").startGCode.contains("G1 X30 Y5 F9000"))
+        // The line still fits on the plate where it had to move: 10 mm to the right of the 18 mm corner
+        // (the general rule, see purgeLinePlacement; it was a per-printer 30 mm before).
+        XCTAssertTrue(try printer("bambu-p1s").startGCode.contains("G1 X28 Y5 F9000"))
         XCTAssertTrue(try printer("bambu-a1").startGCode.contains("G1 X10 Y5 F9000"))
     }
 

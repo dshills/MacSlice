@@ -19,9 +19,36 @@ private func num(_ v: Double) -> String {
     return s
 }
 
+/// Where the purge line of a rectangular bed goes, in millimetres from the bed's front-left corner:
+/// along the front edge, 10 mm in from the left and 5 mm in from the front. Where that would come
+/// within 3 mm of an unprintable area it starts 10 mm to the right of the area instead, or failing
+/// that 5 mm behind it. The line runs from `x` to `x + length` at `y` and comes back half a
+/// millimetre further in.
+func purgeLinePlacement(bedWidth: Double, bedDepth: Double, avoiding areas: [BedRect]) -> (x: Double, y: Double, length: Double) {
+    let inset = 10.0, front = 5.0
+    let wanted = Swift.min(80, (bedWidth * 0.4).rounded(.down))
+    guard !areas.isEmpty else { return (inset, front, wanted) }
+    // The line, with a millimetre of room around it, stays 2 mm away from each area.
+    let keepOut = areas.map { $0.grown(by: 2) }
+    func clear(_ x: Double, _ y: Double, _ length: Double) -> Bool {
+        x >= inset - 1e-9 && x + length <= bedWidth - inset + 1e-9 && y + 0.5 <= bedDepth - front + 1e-9
+            && !keepOut.contains { $0.overlaps(minX: x - 1, minY: y - 1, maxX: x + length + 1, maxY: y + 1.5, tolerance: 1e-6) }
+    }
+    let ys = [front] + areas.map { $0.maxY + front }.sorted()
+    let xs = [inset] + areas.map { $0.maxX + inset }.sorted()
+    var length = wanted
+    while length >= 20 {
+        for y in ys {
+            for x in xs where clear(x, y, length) { return (x, y, length) }
+        }
+        length -= 10
+    }
+    return (inset, front, wanted)
+}
+
 /// Self-contained start sequence: heat, home, optional levelling, purge line along the front edge.
 /// Positions are baked in for the given bed; temperatures use placeholders.
-private func makeStartGCode(_ p: PrinterProfile, levelling: [String], purgeFromLeft: Double = 10) -> String {
+private func makeStartGCode(_ p: PrinterProfile, levelling: [String]) -> String {
     var g: [String] = []
     g.append("; MacSlice start G-code: \(p.name)")
     if p.heatedBed { g.append("M140 S{bed_temp_first_layer} ; start heating the bed") }
@@ -47,11 +74,12 @@ private func makeStartGCode(_ p: PrinterProfile, levelling: [String], purgeFromL
         x0 = cx - length / 2
         y0 = cy - (r - inset)
     } else {
-        length = min(80, (p.bedWidth * 0.4).rounded(.down))
+        let spot = purgeLinePlacement(bedWidth: p.bedWidth, bedDepth: p.bedDepth, avoiding: p.unprintableRects)
+        length = spot.length
         let left = p.originAtCenter ? -p.bedWidth / 2 : 0
         let front = p.originAtCenter ? -p.bedDepth / 2 : 0
-        x0 = left + purgeFromLeft
-        y0 = front + 5
+        x0 = left + spot.x
+        y0 = front + spot.y
     }
     let x1 = x0 + length
     let e = length * 0.1
@@ -135,7 +163,7 @@ private func makePrinter(id: String, name: String, vendor: String,
                          size: (Double, Double, Double),
                          flavor: GCodeFlavor, motion: Motion,
                          limits: Limits, machine: Machine, retraction: Retraction = .direct,
-                         levelling: [String] = [], purgeFromLeft: Double = 10,
+                         levelling: [String] = [], unprintable: [BedRect] = [],
                          originAtCenter: Bool = false,
                          startGCode: String? = nil, endGCode: String? = nil,
                          notes: String = "") -> PrinterProfile {
@@ -169,7 +197,8 @@ private func makePrinter(id: String, name: String, vendor: String,
     p.zHop = retraction.zHop
     p.minTravelForRetraction = retraction.minTravel
     p.notes = notes
-    p.startGCode = startGCode ?? makeStartGCode(p, levelling: levelling, purgeFromLeft: purgeFromLeft)
+    p.unprintableAreas = BedRect.format(unprintable)
+    p.startGCode = startGCode ?? makeStartGCode(p, levelling: levelling)
     p.endGCode = endGCode ?? makeEndGCode(p, motion: motion)
     return p
 }
@@ -186,6 +215,7 @@ private let klipperZTilt = ["Z_TILT_ADJUST ; level the bed", "G28 Z ; re-home Z 
 private let bambuNote = "Start and end G-code are a generic Marlin-compatible sequence, not Bambu Lab's proprietary "
     + "routine (no AMS handling, vibration compensation or lidar calibration). Review before printing."
 private let bambuCornerNote = " The front-left 18 × 28 mm of the plate cannot be printed on: keep parts out of that corner."
+private let bambuCorner = [BedRect(x: 0, y: 0, width: 18, depth: 28)]
 
 // Original Prusa i3 MK3S / MK3S+. Values and sequences are taken from the PrusaResearch vendor bundle that ships
 // with PrusaSlicer 2.9 ("Original Prusa i3 MK3S & MK3S+", normal mode), with these deliberate differences:
@@ -280,8 +310,8 @@ M84 ; disable motors
 //   max_velocity or max_accel times 4 · nozzle² / filament area (klippy/kinematics/extruder.py, and
 //   https://www.klipper3d.org/Config_Reference.html#extruder): 0.266 with a 0.4 mm nozzle and 1.75 mm filament,
 //   so 79.8 mm/s and 798 mm/s² (2.4, Trident), 53.2 mm/s and 532 mm/s² (0.2). A retraction is such a move.
-//   Not carried over: the 0.2's square_corner_velocity of 6 (the estimate uses Klipper's default, 5, for every
-//   Klipper printer), and OrcaSlicer's 325 mm height for the 2.4 350, which the stock position_max does not reach.
+//   The 0.2's square_corner_velocity of 6 is carried as printer.squareCornerVelocity. Not carried over:
+//   OrcaSlicer's 325 mm height for the 2.4 350, which the stock position_max does not reach.
 //
 // Generic Klipper against Klipper itself: Klipper has no default for max_velocity or max_accel (printer.cfg must
 //   give them; config/example-cartesian.cfg has 500 and 3000), max_z_velocity and max_z_accel default to those
@@ -299,6 +329,24 @@ M84 ; disable motors
 //   DEFAULT_ACCELERATION 3000, DEFAULT_RETRACT_ACCELERATION 3000, CLASSIC_JERK on with 10 on X, Y and Z and 5
 //   on E. Its bed is larger (PRINTABLE_RADIUS 140, DELTA_HEIGHT 250): Ø220 is this profile's own size.
 //   The retraction length of both generic Marlin profiles is MacSlice's own.
+//
+// Unprintable areas (`unprintable:`, stored as printer.unprintableAreas): the vendor profile's
+// bed_exclude_area, a polygon list in bed coordinates, read 2026-12-09 from the same OrcaSlicer machine files
+// and their parents and written here as rectangles (x, y, width, depth from the front-left corner):
+//   Bambu Lab P1S, X1 Carbon   "0x0","18x0","18x28","0x28": the front-left 18 × 28 mm. (Their parent
+//                              fdm_bbl_3dp_001_common has a larger area, 28 × 28 plus a strip 8 mm wide up the left
+//                              edge, which both files replace.)
+//   Bambu Lab A1, A1 mini      [] in the printer's own file: none.
+//   Elegoo Centauri Carbon     "246x0","256x0","256x20","246x20": the front-right 10 × 20 mm.
+//   Anycubic Kobra 3           the 255 mm plate with a 2…253 mm hole: a 2 mm border all round.
+//   Qidi X-Plus 4              "0x305","0x302","35x302","35x305" and "305x20","293x20","293x0","305x0": the rear
+//                              3 mm of the left-most 35 mm, and the right-most 12 mm of the front 20 mm.
+//   Everyone else              absent, or "0x0" (no area) in the file or its parents: Creality Ender-3 V3 SE / KE,
+//                              K1, K1 Max and Ender-3; Voron 2.4, Trident and 0.1; Elegoo Neptune 4 Pro; Anycubic
+//                              Kobra 2; Sovol SV06 and SV08; FlashForge Adventurer 5M; MyKlipper and MyMarlin.
+//   Prusa: PrusaResearch.ini gives every printer a plain rectangular bed_shape and has no exclusion key.
+//   OrcaSlicer documents the key as an unprintable area of the plate; it says nothing about the head
+//   travelling over it, so travel moves are not kept out.
 //
 // The speed and acceleration caps (`limits:`) are MacSlice's own except on the Vorons. They are kept at or
 // below the vendor's X/Y machine limits and are lower than them on: Bambu Lab A1 (10000 against 12000 mm/s²),
@@ -323,19 +371,19 @@ extension ProfileLibrary {
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4, minTravel: 1),
                         levelling: marlinProbe, notes: bambuNote),
             // The front-left 18 × 28 mm of the P1S and X1 Carbon plate is not printable (the vendor profile's
-            // bed_exclude_area): the purge line starts 30 mm in from the left, clear of it.
+            // bed_exclude_area); the purge line starts 10 mm to the right of it.
             makePrinter(id: "bambu-p1s", name: "Bambu Lab P1S", vendor: "Bambu Lab",
                         size: (256, 256, 250), flavor: .marlin, motion: .coreXY,
                         limits: Limits(print: 500, travel: 500, accel: 20000),
                         machine: Machine(jerk: 9, zJerk: 3, eJerk: 2.5, z: (20, 500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4, minTravel: 1),
-                        levelling: marlinProbe, purgeFromLeft: 30, notes: bambuNote + bambuCornerNote),
+                        levelling: marlinProbe, unprintable: bambuCorner, notes: bambuNote + bambuCornerNote),
             makePrinter(id: "bambu-x1c", name: "Bambu Lab X1 Carbon", vendor: "Bambu Lab",
                         size: (256, 256, 250), flavor: .marlin, motion: .coreXY,
                         limits: Limits(print: 500, travel: 500, accel: 20000),
                         machine: Machine(jerk: 9, zJerk: 3, eJerk: 2.5, z: (20, 500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4, minTravel: 1),
-                        levelling: marlinProbe, purgeFromLeft: 30, notes: bambuNote + bambuCornerNote),
+                        levelling: marlinProbe, unprintable: bambuCorner, notes: bambuNote + bambuCornerNote),
 
             // Prusa
             makePrinter(id: "prusa-mk3s", name: "Original Prusa i3 MK3S / MK3S+", vendor: "Prusa",
@@ -453,7 +501,7 @@ extension ProfileLibrary {
                         limits: Limits(print: 500, travel: 500, accel: 20000),
                         machine: Machine(jerk: 9, zJerk: 3, eJerk: 2.5, z: (20, 500), e: (30, 5000), retractAccel: 5000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4, minTravel: 0.8),
-                        levelling: klipperMesh,
+                        levelling: klipperMesh, unprintable: [BedRect(x: 246, y: 0, width: 10, depth: 20)],
                         notes: "Runs Elegoo's own Klipper-derived firmware; the start sequence is generic. "
                             + "The front-right 10 × 20 mm of the plate cannot be printed on."),
 
@@ -470,6 +518,9 @@ extension ProfileLibrary {
                         machine: Machine(jerk: 20, zJerk: 5, eJerk: 10, z: (10, 5000), e: (80, 20000), retractAccel: 20000),
                         retraction: Retraction(length: 1, speed: 60, zHop: 0.4, minTravel: 1),
                         levelling: klipperMesh,
+                        // A 2 mm border all round, as four strips.
+                        unprintable: [BedRect(x: 0, y: 0, width: 2, depth: 255), BedRect(x: 253, y: 0, width: 2, depth: 255),
+                                      BedRect(x: 2, y: 0, width: 251, depth: 2), BedRect(x: 2, y: 253, width: 251, depth: 2)],
                         notes: "Runs Anycubic's Klipper-derived Kobra OS; the start sequence is generic and single-colour. "
                             + "The outer 2 mm of the 255 mm plate cannot be printed on."),
 
@@ -494,6 +545,7 @@ extension ProfileLibrary {
                         machine: Machine(jerk: 9, zJerk: 4, eJerk: 4, z: (20, 500), e: (30, 5000), retractAccel: 20000),
                         retraction: Retraction(length: 0.8, speed: 30, zHop: 0.4, minTravel: 1),
                         levelling: klipperMesh,
+                        unprintable: [BedRect(x: 0, y: 302, width: 35, depth: 3), BedRect(x: 293, y: 0, width: 12, depth: 20)],
                         notes: "Enclosed, actively heated chamber (not controlled by this profile). Two strips of the plate cannot "
                             + "be printed on: the rear 3 mm of the left-most 35 mm, and the right-most 12 mm of the front 20 mm."),
 

@@ -21,6 +21,10 @@ struct Footprint {
         self.init(minX: b.min.x, minY: b.min.y, maxX: b.max.x, maxY: b.max.y)
     }
 
+    init(_ r: BedRect) {
+        self.init(minX: Float(r.minX), minY: Float(r.minY), maxX: Float(r.maxX), maxY: Float(r.maxY))
+    }
+
     var width: Float { maxX - minX }
     var depth: Float { maxY - minY }
     var centerX: Float { (minX + maxX) / 2 }
@@ -33,10 +37,19 @@ struct Footprint {
 }
 
 public enum Arranger {
+    /// How far objects are kept from an unprintable area of the bed, as a share of the spacing
+    /// between objects: room for a skirt or a small brim.
+    static let blockedGapShare: Float = 0.5
+
     /// Packs objects on the bed (changes only X/Y position). Returns false when not everything fits.
+    /// `blocked` are the parts of the bed nothing may be placed on (`PrinterProfile.unprintableRects`);
+    /// objects keep half the spacing away from them.
     @discardableResult
-    public static func arrange(_ objects: inout [SceneObject], bedWidth: Float, bedDepth: Float, spacing: Float = 6) -> Bool {
+    public static func arrange(_ objects: inout [SceneObject], bedWidth: Float, bedDepth: Float, spacing: Float = 6,
+                               blocked: [BedRect] = []) -> Bool {
         guard !objects.isEmpty else { return true }
+        let blocks = blocked.map { Footprint($0) }
+        let blockGap = blocks.isEmpty ? 0 : spacing * blockedGapShare
         let bounds = objects.map { $0.worldBounds() }
         let order = objects.indices
             .filter { !bounds[$0].isEmpty }
@@ -59,7 +72,8 @@ public enum Arranger {
         for i in order {
             let size = bounds[i].size
             if let spot = findSpot(width: size.x, depth: size.y, near: centre, placed: placedA,
-                                   bedWidth: bedWidth, bedDepth: bedDepth, spacing: spacing, constrainToBed: true) {
+                                   bedWidth: bedWidth, bedDepth: bedDepth, spacing: spacing, constrainToBed: true,
+                                   blocked: blocks, blockGap: blockGap) {
                 spotsA[i] = spot
                 placedA.append(Footprint(centerX: spot.x, centerY: spot.y, width: size.x, depth: size.y))
             }
@@ -68,7 +82,8 @@ public enum Arranger {
         // Layout B (only when A leaves something out): row packing, which uses a full bed more efficiently.
         var spots = spotsA
         if spotsA.count < order.count {
-            let spotsB = shelfPack(order: order, sizes: bounds.map(\.size), bedWidth: bedWidth, bedDepth: bedDepth, spacing: spacing)
+            let spotsB = shelfPack(order: order, sizes: bounds.map(\.size), bedWidth: bedWidth, bedDepth: bedDepth, spacing: spacing,
+                                   blocked: blocks, blockGap: blockGap)
             if spotsB.count > spotsA.count { spots = spotsB }
         }
 
@@ -104,36 +119,79 @@ public enum Arranger {
     }
 
     /// Packs footprints in rows from the front-left corner, then centres the group on the bed.
-    /// Returns centre positions for the objects that fit.
-    static func shelfPack(order: [Int], sizes: [Vec3], bedWidth: Float, bedDepth: Float, spacing: Float) -> [Int: SIMD2<Float>] {
+    /// Returns centre positions for the objects that fit. Footprints step over `blocked` areas, and
+    /// the group is only centred when that keeps every footprint clear of them.
+    static func shelfPack(order: [Int], sizes: [Vec3], bedWidth: Float, bedDepth: Float, spacing: Float,
+                          blocked: [Footprint] = [], blockGap: Float = 0) -> [Int: SIMD2<Float>] {
         let tol: Float = 1e-3
         let byDepth = order.sorted { sizes[$0].y != sizes[$1].y ? sizes[$0].y > sizes[$1].y : $0 < $1 }
         var spots: [Int: SIMD2<Float>] = [:]
         var x: Float = 0, y: Float = 0, rowDepth: Float = 0
         var maxX: Float = 0, maxY: Float = 0
+        var minX = Float.infinity, minY = Float.infinity
+        func block(at x: Float, _ y: Float, _ w: Float, _ d: Float) -> Footprint? {
+            let f = Footprint(minX: x, minY: y, maxX: x + w, maxY: y + d)
+            return blocked.first { f.conflicts(with: $0, gap: blockGap - tol) }
+        }
         for i in byDepth {
             let w = sizes[i].x, d = sizes[i].y
             if w > bedWidth + tol || d > bedDepth + tol { continue }
-            if x > 0 && x + w > bedWidth + tol {
-                x = 0
-                y += rowDepth + spacing
-                rowDepth = 0
+            var placed = false
+            // Try this row, stepping right past blocked areas, then start new rows until it fits.
+            // Every pass moves right or back, so the loop ends; the count is a backstop.
+            var passes = 0
+            while !placed && passes < 1000 {
+                passes += 1
+                if x > 0 && x + w > bedWidth + tol {
+                    x = 0
+                    y += rowDepth + spacing
+                    rowDepth = 0
+                }
+                if y + d > bedDepth + tol { break }
+                if let b = block(at: x, y, w, d) {
+                    if b.maxX + blockGap + w <= bedWidth + tol {
+                        x = b.maxX + blockGap
+                    } else if rowDepth > 0 {
+                        x = 0
+                        y += rowDepth + spacing
+                        rowDepth = 0
+                    } else {
+                        // An empty row with no room beside the area: start again behind it.
+                        x = 0
+                        y = b.maxY + blockGap
+                    }
+                    continue
+                }
+                placed = true
             }
-            if y + d > bedDepth + tol { continue }
+            guard placed else { continue }
             spots[i] = SIMD2(x + w / 2, y + d / 2)
+            minX = min(minX, x)
+            minY = min(minY, y)
             maxX = max(maxX, x + w)
             maxY = max(maxY, y + d)
             x += w + spacing
             rowDepth = max(rowDepth, d)
         }
-        let shift = SIMD2<Float>((bedWidth - maxX) / 2, (bedDepth - maxY) / 2)
-        return spots.mapValues { $0 + shift }
+        // Without blocked areas the group starts at the front-left corner (minX = minY = 0).
+        let shift = spots.isEmpty ? SIMD2<Float>(0, 0)
+            : SIMD2<Float>((bedWidth - maxX - minX) / 2, (bedDepth - maxY - minY) / 2)
+        let centred = spots.mapValues { $0 + shift }
+        if !blocked.isEmpty {
+            let hits = centred.contains { i, c in
+                let f = Footprint(centerX: c.x, centerY: c.y, width: sizes[i].x, depth: sizes[i].y)
+                return blocked.contains { f.conflicts(with: $0, gap: blockGap - tol) }
+            }
+            if hits { return spots }
+        }
+        return centred
     }
 
     /// Centre of the free position closest to `near` for a footprint of the given size, or nil when
     /// nothing is free (only possible with `constrainToBed`).
     static func findSpot(width: Float, depth: Float, near: SIMD2<Float>, placed: [Footprint],
-                         bedWidth: Float, bedDepth: Float, spacing: Float, constrainToBed: Bool) -> SIMD2<Float>? {
+                         bedWidth: Float, bedDepth: Float, spacing: Float, constrainToBed: Bool,
+                         blocked: [Footprint] = [], blockGap: Float = 0) -> SIMD2<Float>? {
         let tol: Float = 1e-3
         let hw = width / 2, hd = depth / 2
         if constrainToBed && (width > bedWidth + tol || depth > bedDepth + tol) { return nil }
@@ -159,11 +217,19 @@ public enum Arranger {
                 ys.append(r.centerY)
             }
         }
+        // Positions just clear of the areas nothing may stand on.
+        for r in blocked {
+            xs.append(r.minX - blockGap - hw)
+            xs.append(r.maxX + blockGap + hw)
+            ys.append(r.minY - blockGap - hd)
+            ys.append(r.maxY + blockGap + hd)
+        }
         if constrainToBed {
             xs = xs.filter { $0 - hw >= -tol && $0 + hw <= bedWidth + tol }
             ys = ys.filter { $0 - hd >= -tol && $0 + hd <= bedDepth + tol }
         }
         let gap = spacing - tol
+        let keepOut = blockGap - tol
         var best: SIMD2<Float>? = nil
         var bestDist = Float.greatestFiniteMagnitude
         for x in xs {
@@ -174,6 +240,7 @@ public enum Arranger {
                 if dist >= bestDist { continue }
                 let f = Footprint(centerX: x, centerY: y, width: width, depth: depth)
                 if placed.contains(where: { f.conflicts(with: $0, gap: gap) }) { continue }
+                if blocked.contains(where: { f.conflicts(with: $0, gap: keepOut) }) { continue }
                 best = SIMD2(x, y)
                 bestDist = dist
             }
@@ -246,7 +313,8 @@ public extension ProjectModel {
     @discardableResult
     mutating func arrangeAll(spacing: Float = 6) -> Bool {
         Arranger.arrange(&objects, bedWidth: Float(settings.printer.bedWidth),
-                         bedDepth: Float(settings.printer.bedDepth), spacing: spacing)
+                         bedDepth: Float(settings.printer.bedDepth), spacing: spacing,
+                         blocked: settings.printer.unprintableRects)
     }
 
     /// Nearest position to `near` where a footprint fits without touching existing objects:
@@ -257,8 +325,11 @@ public extension ProjectModel {
             .map { $0.worldBounds() }
             .filter { !$0.isEmpty }
             .map { Footprint($0) }
+        let blocked = settings.printer.unprintableRects.map { Footprint($0) }
+        let blockGap = blocked.isEmpty ? 0 : spacing * Arranger.blockedGapShare
         return Arranger.findSpot(width: width, depth: depth, near: near, placed: placed, bedWidth: bedW,
-                                 bedDepth: bedD, spacing: spacing, constrainToBed: true)
+                                 bedDepth: bedD, spacing: spacing, constrainToBed: true,
+                                 blocked: blocked, blockGap: blockGap)
             ?? Arranger.findSpot(width: width, depth: depth, near: near, placed: placed, bedWidth: bedW,
                                  bedDepth: bedD, spacing: spacing, constrainToBed: false)
             ?? near

@@ -45,7 +45,7 @@ enum ToolCatalog {
     private static func projectTools() -> [MCPTool] {
         [
             MCPTool("get_project", title: "Get project",
-                    description: "Returns the current MacSlice project: every object on the bed (id, name, role, filament_slot, per-object overrides, size, position, rotation, scale, whether it fits the build volume), the active printer, filament and process presets, the filament slots of a multi-material print, the calibration sweep if one is set up, the bed size, and headline statistics of the current slice if one is up to date. Call this first to orient yourself.",
+                    description: "Returns the current MacSlice project: every object on the bed (id, name, role, filament_slot, per-object overrides, size, position, rotation, scale, whether it fits the build volume, and on printers that have them whether it stands on an unprintable area of the plate), the active printer (bed size and unprintable_areas_mm, rectangles [x, y, width, depth] from the front-left corner that nothing may be printed on), filament and process presets, the filament slots of a multi-material print, the calibration sweep if one is set up, the bed size, and headline statistics of the current slice if one is up to date. Call this first to orient yourself.",
                     readOnly: true) { server, _ in
                 .json(await projectSummary(server))
             },
@@ -125,6 +125,13 @@ enum ToolCatalog {
                         if !outside.isEmpty {
                             out["objects_outside_build_volume"] = outside
                             out["hint"] = "Some objects no longer fit; use arrange_objects or transform_object."
+                        }
+                        let blocked = model.objects.filter { model.unprintableArea(under: $0) != nil }.map(\.name)
+                        if !blocked.isEmpty {
+                            out["objects_on_unprintable_areas"] = blocked
+                            if outside.isEmpty {
+                                out["hint"] = "Some objects stand on a part of the plate this printer cannot print on; use arrange_objects or transform_object."
+                            }
                         }
                         return JSONBox(out)
                     }
@@ -461,6 +468,8 @@ enum ToolCatalog {
                     var out: [String: Any] = ["object": Describe.object(o, index: i, model: model)]
                     if !model.isWithinBuildVolume(o) {
                         out["warning"] = "The object is now partly outside the build volume."
+                    } else if let area = model.unprintableArea(under: o) {
+                        out["warning"] = "The object now stands on a part of the bed this printer cannot print on (\(area.label))."
                     }
                     return JSONBox(out)
                 }
@@ -515,7 +524,7 @@ enum ToolCatalog {
             },
 
             MCPTool("arrange_objects", title: "Auto-arrange objects",
-                    description: "Packs all objects on the bed without overlaps (changes only X/Y positions). Returns whether everything fits and the new positions.",
+                    description: "Packs all objects on the bed without overlaps, clear of the printer's unprintable areas if it has any (changes only X/Y positions). Returns whether everything fits and the new positions.",
                     schema: Schema.object(["spacing": Schema.number("Gap between objects in mm.", min: 0, max: 100, default: 6)]),
                     idempotent: true) { server, args in
                 let spacing = try args.double("spacing") ?? 6
@@ -576,6 +585,9 @@ enum ToolCatalog {
                     } else {
                         advice.append("The object sticks out of the build volume; move it with transform_object or call arrange_objects.")
                     }
+                }
+                if fits, let area = model.unprintableArea(under: o) {
+                    advice.append("The object stands on a part of the bed this printer cannot print on (\(area.label)); move it with transform_object or call arrange_objects.")
                 }
                 if bounds.min.z > 0.05 {
                     advice.append("The object floats \(JSON.round(bounds.min.z, 2)) mm above the bed; transform it with drop_to_bed=true.")
