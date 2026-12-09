@@ -5,8 +5,12 @@ import SliceKit
 ///
 /// The tower is a rectangle on the bed, `width` wide (X) and as deep (Y) as the busiest layer needs:
 /// one band per filament change. Right after a change the new filament prints its band solid, pushing
-/// `purgeVolume` mm³ through the nozzle; bands that are not needed on a layer get a sparse fill, and
+/// the purge volume through the nozzle; bands that are not needed on a layer get a sparse fill, and
 /// every layer gets a perimeter, so the tower stays level and stable up to the last change.
+///
+/// The purge volume is `purgeVolume` for an automatic change, where the new filament has to flush the
+/// old one out of the nozzle, and the much smaller `manualPurgeVolume` for a manual swap, where the
+/// printer's own change routine has already done that.
 struct WipeTower {
     /// What the planner will do on one layer, worked out ahead of time.
     struct LayerUse {
@@ -37,7 +41,7 @@ struct WipeTower {
         let p = cfg.p
         let w = cfg.lineW
         let width = Swift.max(10, p.wipeTowerWidth)
-        let volume = Swift.max(1, p.purgeVolume)
+        let volume = purgeVolume(cfg)
         // The thinnest changing layer needs the longest line for the same volume, so it sets the band.
         let hMin = Swift.max(0.04, changing.map(\.height).min() ?? p.layerHeight)
         let sp = cfg.spacing(w, hMin)
@@ -45,7 +49,12 @@ struct WipeTower {
         // Deposited cross-section is spacing × height, so the band depth is volume / (height × line length).
         let lines = Swift.max(2, Int((volume / (hMin * lineLen * sp)).rounded(.up)))
         let bandDepth = Double(lines) * sp
-        let depth = Double(maxChanges) * bandDepth + 2 * w
+        // A tall tower with a small purge would be a thin wall: give it spare (sparse) bands until its
+        // depth is a twelfth of its height, never deeper than it is wide.
+        let towerHeight = layers.filter { $0.index <= last }.reduce(0) { $0 + $1.height }
+        let minDepth = Swift.min(width, towerHeight / 12)
+        let bands = Swift.max(maxChanges, Int(((minDepth - 2 * w) / bandDepth).rounded(.up)))
+        let depth = Double(bands) * bandDepth + 2 * w
         // A tower that hangs off the bed (the default spot on a small printer) is pulled back onto it.
         let pr = cfg.s.printer
         let edge = brimMargin(cfg) + 1
@@ -57,7 +66,12 @@ struct WipeTower {
             if abs(cx - x0) > 1e-6 || abs(cy - y0) > 1e-6 { moved = Vec2(x0, y0); x0 = cx; y0 = cy }
         }
         return WipeTower(x0: x0, y0: y0, width: width, depth: depth,
-                         bandDepth: bandDepth, bands: maxChanges, lastLayer: last, purgeVolume: volume, movedFrom: moved)
+                         bandDepth: bandDepth, bands: bands, lastLayer: last, purgeVolume: volume, movedFrom: moved)
+    }
+
+    /// mm³ pushed through after each change with these settings.
+    static func purgeVolume(_ cfg: Cfg) -> Double {
+        Swift.max(1, cfg.s.printer.manualFilamentChange ? Swift.min(cfg.p.purgeVolume, cfg.p.manualPurgeVolume) : cfg.p.purgeVolume)
     }
 
     /// The first layer carries three extra loops outside the footprint.
@@ -113,12 +127,23 @@ struct WipeTower {
     }
 
     /// The solid zigzag that purges after a change. Extrudes exactly `purgeVolume` whatever the layer height.
-    /// - Parameter filamentArea: cross-section of the filament doing the purging (mm²).
-    func purge(band: Int, layer: Int, height: Double, cfg: Cfg, filamentArea: Double) -> [ExtPath] {
+    ///
+    /// Purging is limited by how fast the hot end melts filament, not by print quality, so above the
+    /// first layer it runs at the purging filament's maximum volumetric speed (within the printer's
+    /// speed limit) instead of the infill speed.
+    /// - Parameter filament: the filament doing the purging.
+    func purge(band: Int, layer: Int, height: Double, cfg: Cfg, filament: FilamentProfile) -> [ExtPath] {
         let (pts, length, w) = purgePoints(band: band, layer: layer, height: height, cfg: cfg)
+        let r = filament.diameter / 2
+        let filamentArea = Double.pi * r * r
         guard pts.count >= 2, length > 0.1, filamentArea > 0 else { return [] }
         let e = purgeVolume / filamentArea / length
-        let v = cfg.speed(.wipeTower, layer: layer, width: w, height: height)
+        var v = cfg.speed(.wipeTower, layer: layer, width: w, height: height)
+        let flowPerMM = e * filamentArea
+        if filament.maxVolumetricSpeed > 0, flowPerMM > 1e-9 {
+            let atMaxFlow = filament.maxVolumetricSpeed / flowPerMM
+            v = layer == 0 ? Swift.min(v, atMaxFlow) : Swift.min(atMaxFlow, Swift.max(1, cfg.s.printer.maxPrintSpeed))
+        }
         return [ExtPath(pts: pts, closed: false, feature: .wipeTower, width: w, height: height, ePerMM: e, speed: v)]
     }
 

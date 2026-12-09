@@ -81,7 +81,18 @@ public struct PrinterProfile: Codable, Identifiable, Hashable, Sendable {
     /// `{nozzle_temp}` (new filament). Empty = `T{tool}`. Use `M600` for a manual filament swap on a
     /// single-extruder printer.
     public var toolChangeGCode: String = ""
+    /// Seconds one automatic filament change takes (unload, load). Used for the time estimate only.
+    public var filamentChangeTime: Double = 15
+    /// Seconds one manual filament swap takes, when `toolChangeGCode` asks a person to do it.
+    public var manualFilamentChangeTime: Double = 90
     public var notes: String = ""
+
+    /// True when filament is swapped by hand: the change sequence never names the new slot (for
+    /// example `M600`), so the printer has one extruder and pauses for the user.
+    public var manualFilamentChange: Bool {
+        let t = toolChangeGCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !t.isEmpty && !t.contains("{tool}")
+    }
 
     public init(id: String, name: String, vendor: String) {
         self.id = id
@@ -272,8 +283,11 @@ public struct ProcessProfile: Codable, Identifiable, Hashable, Sendable {
     public var wipeTowerX: Double = 170
     public var wipeTowerY: Double = 140
     public var wipeTowerWidth: Double = 40
-    /// Filament purged after each change (mm³).
+    /// Filament purged after each automatic change, to flush the previous filament out of the nozzle (mm³).
     public var purgeVolume: Double = 140
+    /// Filament primed after a manual swap (mm³). The printer's own change routine has already flushed
+    /// the old filament, so the tower only brings the nozzle back up to pressure.
+    public var manualPurgeVolume: Double = 15
 
     // Calibration
     /// When not `.none`, one parameter changes by `calibrationStep` every `calibrationBandHeight` mm of Z,

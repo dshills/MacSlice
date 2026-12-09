@@ -24,6 +24,10 @@ struct DocumentState: Equatable {
 /// Guards against stacking two "save changes?" prompts (⌘O pressed twice, say).
 @MainActor private var documentPromptIsActive = false
 
+/// The change count the user chose not to save when the window closed. Closing the last window
+/// quits the app, and that quit must not ask the question they have just answered.
+@MainActor private var discardedChangeCount: Int?
+
 private let recentProjectsKey = "document.recentProjects"
 private let maxRecentProjects = 10
 
@@ -75,6 +79,7 @@ extension AppState {
     /// Edited dot in the close button and the proxy icon in the title bar.
     func syncDocumentWindow(_ window: NSWindow? = nil) {
         guard let window = window ?? mainWindow else { return }
+        MainWindowCloseGuard.install(on: window)
         let edited = hasUnsavedChanges
         if window.isDocumentEdited != edited { window.isDocumentEdited = edited }
         if window.representedURL != document.url { window.representedURL = document.url }
@@ -306,10 +311,26 @@ extension AppState {
         }
     }
 
+    /// The window's close button, File ▸ Close and ⌘W all end up here. With unsaved changes the
+    /// window stays open while a sheet asks what to do with them, and closes afterwards unless the
+    /// user cancels or the save does not go through. Returns true when it may close right away.
+    func mainWindowShouldClose(_ window: NSWindow) -> Bool {
+        guard hasUnsavedChanges else { return true }
+        Task {
+            guard await confirmCloseDocument() else { return }
+            // Still unsaved after a yes means "Don't Save".
+            discardedChangeCount = hasUnsavedChanges ? document.changeCount : nil
+            window.close()
+        }
+        return false
+    }
+
     /// The same question when quitting. Synchronous and app-modal, so it also works after the
     /// window has been closed. Returns true when the app may quit.
     func confirmCloseDocumentBeforeQuit() -> Bool {
         guard hasUnsavedChanges else { return true }
+        // Already answered with "Don't Save" when the window closed, and nothing changed since.
+        if discardedChangeCount == document.changeCount, mainWindow?.isVisible != true { return true }
         guard !documentPromptIsActive else { return false }
         documentPromptIsActive = true
         defer { documentPromptIsActive = false }
@@ -367,6 +388,41 @@ extension AppState {
             return await panel.beginSheetModal(for: window)
         }
         return panel.runModal()
+    }
+}
+
+// MARK: - Closing the window
+
+/// SwiftUI owns the delegate of a `Window` scene's window and offers no "may this window close?"
+/// hook. This object stands in front of SwiftUI's delegate, answers that one question and passes
+/// every other delegate message straight through.
+private final class MainWindowCloseGuard: NSObject, NSWindowDelegate {
+    private static var associationKey: UInt8 = 0
+    private weak var forwarded: NSWindowDelegate?
+
+    /// Puts a guard on `window` unless it already has one. Safe to call often: if SwiftUI installs a
+    /// new delegate later, the next call wraps that one.
+    @MainActor
+    static func install(on window: NSWindow) {
+        if window.delegate is MainWindowCloseGuard { return }
+        let closeGuard = MainWindowCloseGuard()
+        closeGuard.forwarded = window.delegate
+        // The window does not retain its delegate, so tie the guard's lifetime to the window.
+        objc_setAssociatedObject(window, &associationKey, closeGuard, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        window.delegate = closeGuard
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard AppState.shared.mainWindowShouldClose(sender) else { return false }
+        return forwarded?.windowShouldClose?(sender) ?? true
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        super.responds(to: aSelector) || (forwarded?.responds(to: aSelector) ?? false)
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        forwarded
     }
 }
 

@@ -213,31 +213,44 @@ enum PathBuilder {
         let solidSpacing = cfg.spacing(solidW, h)
         let solidE = cfg.ePerMM(solidW, h)
 
+        // A fill's lines are joined along its boundary — the zig-zag turns of solid fill, the anchors of
+        // sparse infill — and those joints lay down plastic too. So the lines are clipped half a line
+        // spacing inside the area to fill: the joints then run in a lane of their own next to the wall,
+        // and lines plus joints add up to the area instead of exceeding it. Without this a strip a few
+        // lines wide was over-filled by 15 % and more.
+        func lanes(_ r: Region, _ spacing: Double, minArea: Double) -> [Polygon] {
+            r.offset(-spacing / 2).polygons(minArea: minArea)
+        }
+        let infillLane = cfg.spacing(w.infill, h)
+        func sparseLines(_ region: Region, density percent: Double, pattern: InfillPattern) -> [[Vec2]] {
+            // Anchors run half a line spacing inside the area, moved out to their own overlap with the
+            // wall when the profile's infill overlap is smaller.
+            let overlap = Swift.max(0, Swift.min(0.5, p.infillOverlap / 100))
+            let inset = infillLane / 2 - Swift.max(0, Fill.anchorWallOverlap - overlap) * w.infill
+            let polys = region.offset(-Swift.max(0, inset)).polygons(minArea: 0.2)
+            guard !polys.isEmpty else { return [] }
+            let density = Swift.max(1, Swift.min(100, percent)) / 100
+            // Density is counted in line spacings (how far apart fused lines sit), the convention other
+            // slicers use, so 100 % is exactly solid. The gyroid's period is calibrated on the line width.
+            let unit = pattern == .gyroid ? w.infill : infillLane
+            return Fill.sparse(pattern: pattern, region: region, polygons: polys, edges: EdgeSet(polygons: polys),
+                               lineSpacing: unit / density, baseAngle: baseAngle, layerIndex: i, z: zs[i].sliceZ,
+                               anchorWidth: w.infill, lane: infillLane)
+        }
+
         // Sparse infill first, then solid areas, visible top surface last.
         if !s.sparse.isEmpty {
-            let polys = s.sparse.polygons(minArea: 0.2)
-            if !polys.isEmpty {
-                let density = Swift.max(1, Swift.min(100, p.infillDensity)) / 100
-                let spacing = w.infill / density
-                let edges = EdgeSet(polygons: polys)
-                let lines = Fill.sparse(pattern: p.infillPattern, region: s.sparse, polygons: polys, edges: edges,
-                                        lineSpacing: spacing, baseAngle: baseAngle, layerIndex: i, z: zs[i].sliceZ)
-                let presorted = false
-                add(lines, feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: presorted)
-            }
+            add(sparseLines(s.sparse, density: p.infillDensity, pattern: p.infillPattern),
+                feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: false)
         }
         // Modifier volumes: same idea, their own density and pattern.
         for zone in s.zones {
-            let polys = zone.region.polygons(minArea: 0.2)
-            guard !polys.isEmpty else { continue }
-            let density = Swift.max(1, Swift.min(100, zone.density)) / 100
-            let lines = Fill.sparse(pattern: zone.pattern, region: zone.region, polygons: polys, edges: EdgeSet(polygons: polys),
-                                    lineSpacing: w.infill / density, baseAngle: baseAngle, layerIndex: i, z: zs[i].sliceZ)
-            add(lines, feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: false)
+            add(sparseLines(zone.region, density: zone.density, pattern: zone.pattern),
+                feature: .sparseInfill, width: w.infill, ePerMM: cfg.ePerMM(w.infill, h), ordered: false)
         }
         if !s.solid.isEmpty {
-            let polys = s.solid.polygons(minArea: 0.05)
-            add(Fill.solid(polygons: polys, angle: solidAngle, spacing: solidSpacing, monotonic: false),
+            add(Fill.solid(polygons: s.solid.polygons(minArea: 0.05), lanes: lanes(s.solid, solidSpacing, minArea: 0.02),
+                           angle: solidAngle, spacing: solidSpacing, monotonic: false),
                 feature: .solidInfill, width: solidW, ePerMM: solidE, ordered: false)
         }
         if !s.bottom.isEmpty {
@@ -247,7 +260,8 @@ enum PathBuilder {
                     add(Fill.concentric(region: s.bottom, spacing: solidSpacing), closed: true,
                         feature: .bottomSurface, width: solidW, ePerMM: solidE, ordered: true)
                 } else {
-                    add(Fill.solid(polygons: polys, angle: solidAngle, spacing: solidSpacing),
+                    add(Fill.solid(polygons: polys, lanes: lanes(s.bottom, solidSpacing, minArea: 0.02),
+                                   angle: solidAngle, spacing: solidSpacing),
                         feature: .bottomSurface, width: solidW, ePerMM: solidE, ordered: true)
                 }
             } else if !polys.isEmpty {
@@ -259,12 +273,12 @@ enum PathBuilder {
             }
         }
         if !s.top.isEmpty {
-            let polys = s.top.polygons(minArea: 0.05)
             if p.topSurfacePattern == .concentric {
                 add(Fill.concentric(region: s.top, spacing: solidSpacing), closed: true,
                     feature: .topSurface, width: solidW, ePerMM: solidE, ordered: true)
             } else {
-                add(Fill.solid(polygons: polys, angle: solidAngle, spacing: solidSpacing),
+                add(Fill.solid(polygons: s.top.polygons(minArea: 0.05), lanes: lanes(s.top, solidSpacing, minArea: 0.02),
+                               angle: solidAngle, spacing: solidSpacing),
                     feature: .topSurface, width: solidW, ePerMM: solidE, ordered: true)
             }
             if p.ironing {

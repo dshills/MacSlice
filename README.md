@@ -33,7 +33,7 @@ open build/Build/Products/Release/MacSlice.app
 
 Launch arguments: `--demo` loads a sample cube, `--autoslice` slices on launch.
 
-Run the tests (204 across six suites):
+Run the tests (246 across six suites):
 
 ```bash
 cd Core && swift test
@@ -58,17 +58,17 @@ There is one window and no wizard. Drop an STL, OBJ or 3MF onto the viewport (or
 
 | Area | Features |
 | --- | --- |
-| Layers | Fixed or adaptive layer height, separate first layer, elephant-foot compensation |
+| Layers | Fixed or adaptive layer height, separate first layer, elephant-foot compensation that keeps thin features and sharp tips |
 | Walls | Any wall count, inner/outer ordering, seam aligned / nearest / rear / random / sharpest corner, painted seams, fuzzy skin, thin walls and gap fill |
-| Infill | Grid, lines, triangles, cubic, gyroid, honeycomb, concentric; monotonic or concentric top surfaces; ironing |
+| Infill | Grid, lines, triangles, cubic, gyroid, honeycomb, concentric, with sparse infill joined along the walls into long anchored paths; monotonic or concentric top surfaces; ironing |
 | Overhangs | Bridge detection with span-aligned direction, normal supports and tree supports, interface layers, build-plate-only option, painted and volume-based support enforcers / blockers |
 | Adhesion | Skirt, brim, raft |
 | Per object | Filament slot, setting overrides, modifier volumes |
-| Multi-material | Any number of filament slots, wipe tower with a set purge volume, per-filament temperature / pressure advance / retraction, custom tool-change G-code (`M600` for manual swaps on a single-extruder printer) |
+| Multi-material | Any number of filament slots, tool order that minimises filament changes over the whole print, wipe tower with a set purge volume (a small prime only for manual swaps), per-filament temperature / pressure advance / retraction, custom tool-change G-code (`M600` for manual swaps on a single-extruder printer), warnings for mismatched bed temperatures and for a tower that dominates the print |
 | Calibration | Temperature, pressure advance, retraction and flow sweeps by height |
 | Modes | Spiral vase |
 | Motion | Retraction, z-hop, retract only when crossing walls, nearest-neighbour path ordering, per-feature speeds and accelerations, volumetric flow limit, minimum layer time and fan control |
-| Output | Marlin, Klipper and RepRapFirmware G-code, optional arc fitting (G2/G3), pressure advance, time and filament estimate, PrusaSlicer/Cura-style header comments |
+| Output | Marlin, Klipper and RepRapFirmware G-code, optional arc fitting (G2/G3), pressure advance, filament estimate, time estimate from a firmware-style motion planner (Marlin jerk or Klipper corner velocity), PrusaSlicer/Cura-style header comments |
 | Profiles | 28 printers, 14 filaments, 14 process presets. The Original Prusa MK3S/MK3S+ profile, Prusament PLA/PETG and the three `@MK3S` process presets use the values from Prusa's own PrusaSlicer bundle |
 
 Speed on an M4 Pro (release build): a 20 mm cube slices in about 10 ms; a 1-million-triangle, 50 MB STL loads, slices and writes 13.7 MB of G-code in about 0.6 s.
@@ -125,21 +125,28 @@ project.yml           XcodeGen project definition
 
 Not implemented:
 
-- Infill anchoring. Sparse infill is not tied into the walls the way PrusaSlicer does it; on a part with many small infill regions (a gear) this uses about 4 % less filament than PrusaSlicer, while a plain cube matches within 0.2 %.
-- Solid infill in a strip only a couple of lines wide over-extrudes by roughly 15 %.
 - True variable-width (Arachne) walls. Thin features get single gap-fill lines of matching width, not walls that vary along their length.
+- Thick bridge infill for the first solid layer over sparse infill. PrusaSlicer prints that layer heavier, which is most of why MacSlice uses about 2 % less filament on the MK3S cube and gear.
 - Paint is per whole triangle, so a coarse mesh paints in large facets. There is no MCP tool for painting.
 - Colour changes inside one object (painted multi-colour); filament slots are per object.
-- Input-shaping-aware time estimates.
+- Purge volumes per filament pair; one volume applies to every change.
 - Bambu Lab network printing, and PrusaLink username/password (digest) login. Only API-key servers are supported.
+
+Known inaccuracies:
+
+- Sparse infill is placed on a grid fixed to the bed, not to the part, so the amount varies a little with where the part sits. Against PrusaSlicer on a 20 mm cube: gyroid, cubic, triangles and lines are within 4 %, grid is about 11 % lighter and honeycomb about a third lighter. Concentric sparse infill is not anchored to the walls.
+- Solid fill in a strip a few lines wide is within 3 % of the modelled volume when the strip is square to the fill direction, and within about 6 % when it is turned.
+- The time estimate leaves out the start and end G-code (about 12 s on the MK3S). Z and extruder jerk use the MK3S values for every Marlin printer, and Marlin printers other than the Prusa ones use a guessed jerk.
+- With cooling slowdown active, layers are slowed proportionally until they meet the minimum layer time; PrusaSlicer caps the fastest moves instead, so the two give different times for small parts.
 
 Things to check before a real print:
 
 - Nothing here has been printed on real hardware, and network printing has only been run against mock servers built from the public API documentation.
-- Printer profiles other than the Prusa MK3S were written from memory, not from vendor files, and their start and end G-code is generic. Bambu Lab machines in particular expect their own start sequence.
+- Printer profiles other than the Prusa MK3S were written from memory, not from vendor files, and their start and end G-code is generic. Only the motion limits of the other Prusa printers and the Sovol SV06 have been checked against PrusaSlicer's bundled profiles. Bambu Lab machines in particular expect their own start sequence.
 - Arc fitting needs firmware support: `ARC_SUPPORT` in Marlin, `[gcode_arcs]` in Klipper.
-- The default purge volume (140 mm³ per change) makes the wipe tower the largest part of a small multi-material print. Lower `process.purgeVolume` if your filaments allow it.
-- The time estimate models acceleration, corner speeds and Z limits. It reads about 7–10 % longer than PrusaSlicer's with cooling off, and differs more when minimum layer time kicks in, because the two apply that slowdown differently.
+- Automatic filament changes purge 140 mm³ each (`process.purgeVolume`), which makes the wipe tower the largest part of a small multi-material print; the slicer warns when it is more than half the filament. Manual `M600` swaps only prime 15 mm³ (`process.manualPurgeVolume`) but are estimated at 90 s each (`printer.manualFilamentChangeTime`).
+- In a multi-material print the bed stays at the temperature of the filament that prints most of the first layer, with a warning when the filaments differ by more than 10 °C.
+- A spiral vase has no seam; seam paint only places the single mark where the spiral starts.
 
 ## License
 

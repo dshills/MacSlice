@@ -14,6 +14,8 @@ struct ToolPlanner {
     /// Painted seam points on the current layer (see `LayerPlan.seamEnforce` / `seamBlock`).
     private var seamEnforce: [Vec2] = []
     private var seamBlock: [Vec2] = []
+    /// Set once the first spiral (vase mode) loop has been started.
+    private var spiralStarted = false
     private var rng = SplitMix(seed: 0xC0FFEE)
     private let zSpeed = 10.0
     /// Filament slot currently loaded.
@@ -28,8 +30,16 @@ struct ToolPlanner {
     private var layerChanges = 0
     private var changesDone = 0
     private var towerShellDone = false
-    /// Seconds allowed for one filament change in the time estimate.
-    static let toolChangeSeconds = 15.0
+    /// Slot order for each layer (by `LayerPlan.index`), worked out over the whole print by `prepare`
+    /// so that it changes filament as few times as possible.
+    private var plannedOrder: [Int: [Int]] = [:]
+    /// Seconds allowed for one filament change in the time estimate: the printer's figure for an
+    /// automatic change, or for a manual swap when the change sequence pauses for the user.
+    var toolChangeSeconds: Double { Self.toolChangeSeconds(cfg.s.printer) }
+
+    static func toolChangeSeconds(_ pr: PrinterProfile) -> Double {
+        Swift.max(0, pr.manualFilamentChange ? pr.manualFilamentChangeTime : pr.filamentChangeTime)
+    }
 
     init(cfg: Cfg) {
         self.cfg = cfg
@@ -114,19 +124,26 @@ struct ToolPlanner {
         // of the filaments on it, and every move its own filament's speed floor. Filament changes
         // take time too, during which the part cools.
         let cooling = slotCooling(moves)
-        let changeTime = Double(cooling.changes) * Self.toolChangeSeconds
+        let changeTime = Double(cooling.changes) * toolChangeSeconds
         if lp.index >= 1, cooling.minLayerTime > 0, t + changeTime < cooling.minLayerTime, cfg.p.calibration != .flowTower {
-            var extrusionTime = 0.0
-            for m in moves where m.feature.isExtrusion { extrusionTime += Double(m.duration) }
-            let other = t - extrusionTime + changeTime
-            let target = cooling.minLayerTime - other
-            if extrusionTime > 0, target > extrusionTime {
-                let factor = extrusionTime / target
+            // Slowing every extrusion by the same ratio lengthens the layer by less than that ratio, because
+            // short segments spend their time accelerating and never reached the old speed anyway. So
+            // repeat until the estimate meets the minimum or every move sits on its speed floor.
+            for _ in 0..<12 where t + changeTime < cooling.minLayerTime * 0.995 {
+                var extrusionTime = 0.0
+                for m in moves where m.feature.isExtrusion { extrusionTime += Double(m.duration) }
+                let other = t - extrusionTime + changeTime
+                let target = cooling.minLayerTime - other
+                guard extrusionTime > 0, target > extrusionTime else { break }
+                let factor = Float(extrusionTime / target)
+                var changed = false
                 for k in 0..<moves.count where moves[k].feature.isExtrusion {
                     let floorV = cooling.speedFloor[Swift.min(Int(moves[k].tool), cooling.speedFloor.count - 1)]
-                    let slowed = Swift.max(floorV, moves[k].feedrate * Float(factor))
-                    moves[k].feedrate = Swift.min(moves[k].feedrate, slowed)
+                    let slowed = Swift.min(moves[k].feedrate, Swift.max(floorV, moves[k].feedrate * factor))
+                    if slowed < moves[k].feedrate - 0.01 { changed = true }
+                    moves[k].feedrate = slowed
                 }
+                guard changed else { break }
                 t = Self.estimate(&moves, start: start, cfg: cfg, layer: lp.index)
             }
         }
@@ -138,29 +155,101 @@ struct ToolPlanner {
                 let limit = Swift.min(moves.count, k + 8)
                 while j < limit, moves[j].tool == moves[k].tool, moves[j].feature != .wipeTower { j += 1 }
                 let at = j < limit && moves[j].tool == moves[k].tool ? j : k
-                moves[at].duration += Float(Self.toolChangeSeconds)
+                moves[at].duration += Float(toolChangeSeconds)
             }
             t += changeTime
         }
         return SlicedLayer(index: lp.index, z: Float(lp.z), height: Float(lp.height), start: start, moves: moves, duration: Float(t))
     }
 
-    /// Slots used on this layer: the loaded one first (no change needed), then ascending.
+    /// Slots used on this layer, in printing order: the order `prepare` planned for the whole print,
+    /// or, without a plan, the loaded one first (no change needed) and then ascending.
     private func toolOrder(_ lp: LayerPlan) -> [Int] {
-        Self.toolOrder(lp, loaded: toolChosen ? Int(tool) : nil)
+        if let planned = plannedOrder[lp.index] { return planned }
+        var order = Self.slotsUsed(lp)
+        if toolChosen, let k = order.firstIndex(of: Int(tool)) {
+            order.remove(at: k)
+            order.insert(Int(tool), at: 0)
+        }
+        return order
     }
 
-    private static func toolOrder(_ lp: LayerPlan, loaded: Int?) -> [Int] {
+    /// Slots that print something on this layer, ascending.
+    private static func slotsUsed(_ lp: LayerPlan) -> [Int] {
         var used = Set<Int>()
         for isl in lp.islands where !isl.outerWalls.isEmpty || !isl.innerWalls.isEmpty || !isl.groups.isEmpty {
             used.insert(Swift.max(0, Swift.min(255, isl.tool)))
         }
-        var order = used.sorted()
-        if let loaded, let k = order.firstIndex(of: loaded) {
-            order.remove(at: k)
-            order.insert(loaded, at: 0)
+        return used.sorted()
+    }
+
+    /// Orders the slots of every layer so that the whole print changes filament as few times as possible.
+    ///
+    /// A layer that uses n slots needs n − 1 changes whatever the order; the only freedom is which slot
+    /// it starts and ends with, and a change between two layers is saved whenever one ends with the slot
+    /// the next one starts with. This picks those ends by dynamic programming over the layers, so the
+    /// result is the true minimum, not a layer-by-layer guess.
+    /// - Parameters:
+    ///   - sets: slots used by each layer, in print order; empty for a layer that prints no model.
+    ///   - loaded: slot in the nozzle before the first layer, when that is already decided.
+    /// - Returns: for each layer, its slots in printing order (empty where `sets` is empty).
+    static func toolOrders(for sets: [[Int]], loaded: Int?) -> [[Int]] {
+        let layers = sets.map { Array(Set($0)).sorted() }
+        let active = layers.indices.filter { !layers[$0].isEmpty }
+        guard !active.isEmpty else { return layers }
+        let inf = Int.max / 4
+        // cost[k][j]: fewest changes up to active layer k when it ends with its j-th slot.
+        var cost: [[Int]] = []
+        // first[k][j]: index of the slot that layer starts with; from[k][j]: index of the previous
+        // layer's last slot (−1 for none).
+        var first: [[Int]] = [], from: [[Int]] = []
+        for (k, li) in active.enumerated() {
+            let slots = layers[li]
+            let n = slots.count
+            // Cheapest way to arrive with slot `slots[f]` in the nozzle, and where from.
+            var entry = [Int](repeating: 0, count: n), entryFrom = [Int](repeating: -1, count: n)
+            if k == 0 {
+                if let loaded { for f in 0..<n where slots[f] != loaded { entry[f] = 1 } }
+            } else {
+                let prevSlots = layers[active[k - 1]]
+                let prevCost = cost[k - 1]
+                var bestPrev = 0
+                for j in prevCost.indices where prevCost[j] < prevCost[bestPrev] { bestPrev = j }
+                for f in 0..<n {
+                    // Staying on the same slot costs nothing; coming from any other costs one change.
+                    entry[f] = prevCost[bestPrev] + (prevSlots[bestPrev] == slots[f] ? 0 : 1)
+                    entryFrom[f] = bestPrev
+                    if let j = prevSlots.firstIndex(of: slots[f]), prevCost[j] <= entry[f] {
+                        entry[f] = prevCost[j]
+                        entryFrom[f] = j
+                    }
+                }
+            }
+            var c = [Int](repeating: inf, count: n), fi = [Int](repeating: 0, count: n), fr = [Int](repeating: -1, count: n)
+            for l in 0..<n {
+                for f in 0..<n where (n == 1 || f != l) && entry[f] + n - 1 < c[l] {
+                    c[l] = entry[f] + n - 1
+                    fi[l] = f
+                    fr[l] = entryFrom[f]
+                }
+            }
+            cost.append(c)
+            first.append(fi)
+            from.append(fr)
         }
-        return order
+        var out = layers
+        var l = 0
+        for j in cost[cost.count - 1].indices where cost[cost.count - 1][j] < cost[cost.count - 1][l] { l = j }
+        for k in stride(from: active.count - 1, through: 0, by: -1) {
+            let slots = layers[active[k]]
+            let f = first[k][l]
+            var order = [slots[f]]
+            for (j, s) in slots.enumerated() where j != f && j != l { order.append(s) }
+            if l != f { order.append(slots[l]) }
+            out[active[k]] = order
+            l = Swift.max(0, from[k][l])
+        }
+        return out
     }
 
     // MARK: Filament slots
@@ -173,12 +262,14 @@ struct ToolPlanner {
         var loaded: Int? = toolChosen ? Int(tool) : nil
         var first: Int? = nil
         var usedSlots = Set<Int>()
-        for lp in plans {
-            let order = lp.spiral ? [] : Self.toolOrder(lp, loaded: loaded)
+        let orders = Self.toolOrders(for: plans.map { $0.spiral ? [] : Self.slotsUsed($0) }, loaded: loaded)
+        plannedOrder = [:]
+        for (lp, order) in zip(plans, orders) {
             guard let lead = order.first else {
                 uses.append(WipeTower.LayerUse(index: lp.index, height: lp.height, changes: 0))
                 continue
             }
+            plannedOrder[lp.index] = order
             if first == nil { first = lead }
             usedSlots.formUnion(order)
             let changes = loaded == nil || lead == loaded ? order.count - 1 : order.count
@@ -295,12 +386,8 @@ struct ToolPlanner {
             parked[newSlot] = 0
         }
         if purging, let tower {
-            let fil = filament(tool)
-            let r = fil.diameter / 2
-            for var path in tower.purge(band: changesDone, layer: ctx.index, height: layerHeight, cfg: cfg, filamentArea: .pi * r * r) {
-                // Purging is solid extrusion: keep it within what the new filament can melt.
-                let area = path.ePerMM * .pi * r * r
-                if fil.maxVolumetricSpeed > 0, area > 1e-9 { path.speed = Swift.min(path.speed, fil.maxVolumetricSpeed / area) }
+            // Purging is solid extrusion at the rate the new filament can melt (see `WipeTower.purge`).
+            for path in tower.purge(band: changesDone, layer: ctx.index, height: layerHeight, cfg: cfg, filament: filament(tool)) {
                 printOpen(path.pts, path, &moves, ctx, edges, sameIsland: true)
             }
             changesDone += 1
@@ -504,10 +591,22 @@ struct ToolPlanner {
             }
         }
         guard let wall = best, bestLen > 1 else { return }
-        let k = nearestVertex(wall.pts, to: pos).0
-        var pts: [Vec2] = Array(wall.pts[k...])
-        pts.append(contentsOf: wall.pts[..<k])
-        pts.append(wall.pts[k])
+        var loop = wall.pts
+        // Each turn begins exactly where the last one ended, even when that is the middle of an edge.
+        var k = spiralStarted ? Self.splitAtNearestPoint(&loop, to: pos) : nearestVertex(loop, to: pos).0
+        // A spiral has no seam, but the point where it leaves the solid bottom shows as a single mark.
+        // Painted seams place that mark: on "enforce" paint when there is some, otherwise off "block" paint.
+        if !spiralStarted {
+            spiralStarted = true
+            if let painted = paintedSeam(&loop, hints: nil) {
+                k = painted
+            } else {
+                k = avoidingBlockedSeam(loop, chosen: k, policy: .nearest)
+            }
+        }
+        var pts: [Vec2] = Array(loop[k...])
+        pts.append(contentsOf: loop[..<k])
+        pts.append(loop[k])
         // Start at the bottom of this layer, then climb one layer height over the loop.
         var startCtx = ctx
         startCtx.z = lp.zBottom
@@ -539,6 +638,33 @@ struct ToolPlanner {
         pos = prev
         z = lp.z
         hasExtruded = true
+    }
+
+    /// Index of the point of the closed loop nearest `p`, inserting a vertex when that point is inside an edge.
+    static func splitAtNearestPoint(_ loop: inout [Vec2], to p: Vec2) -> Int {
+        let n = loop.count
+        guard n >= 2 else { return 0 }
+        var bestSeg = 0
+        var bestPoint = loop[0]
+        var bestD = Double.infinity
+        for i in 0..<n {
+            let a = loop[i], b = loop[(i + 1) % n]
+            let ab = b - a
+            let len2 = dot2(ab, ab)
+            let t = len2 > 1e-18 ? Swift.max(0, Swift.min(1, dot2(p - a, ab) / len2)) : 0
+            let q = a + ab * t
+            let d = dist2(p, q)
+            if d < bestD {
+                bestD = d
+                bestSeg = i
+                bestPoint = q
+            }
+        }
+        let next = (bestSeg + 1) % n
+        if dist(loop[bestSeg], bestPoint) <= 0.05 { return bestSeg }
+        if dist(loop[next], bestPoint) <= 0.05 { return next }
+        loop.insert(bestPoint, at: bestSeg + 1)
+        return bestSeg + 1
     }
 
     // MARK: Seams
@@ -740,89 +866,28 @@ struct ToolPlanner {
 
     // MARK: Time estimation
 
-    /// Fills in `duration` for every move using a trapezoidal velocity profile with cornering limits.
+    /// Fills in `duration` for every move by running the layer through the firmware motion model
+    /// (`MotionPlanner`): trapezoids under per-axis limits, with jerk-limited junction speeds.
     /// Returns the layer total in seconds.
     static func estimate(_ moves: inout [ToolMove], start: Vec3, cfg: Cfg, layer: Int) -> Double {
         let n = moves.count
         guard n > 0 else { return 0 }
-        var dirs = [SIMD3<Float>](repeating: .zero, count: n)
-        var lens = [Float](repeating: 0, count: n)
+        let limits = MotionLimits(printer: cfg.s.printer)
+        var blocks = [MotionBlock]()
+        blocks.reserveCapacity(n)
         var prev = start
-        for i in 0..<n {
-            let m = moves[i]
+        for m in moves {
             let p = Vec3(m.x, m.y, m.z)
             let d = p - prev
-            let l = simd_length(d)
-            lens[i] = l
-            if l > 1e-6 { dirs[i] = d / l }
             prev = p
+            // Travel carries no filament; a retraction is the extruder moving on its own.
+            let e: Float = m.feature == .travel ? 0 : m.e
+            blocks.append(MotionBlock(delta: SIMD4(d.x, d.y, d.z, e), feed: m.feedrate,
+                                      accel: Float(cfg.acceleration(m.feature, layer: layer))))
         }
-        // Corner speed, Marlin "classic jerk" style: the velocity change across a junction may not exceed
-        // the printer's jerk, so v · |d₁ − d₂| ≤ jerk.
-        let jerk = Float(Swift.max(1, cfg.s.printer.jerk))
-        var vj = [Float](repeating: 0, count: n + 1)   // vj[i]: speed entering move i; vj[n] = 0
-        var acc = [Float](repeating: 1000, count: n)
-        let pr = cfg.s.printer
-        let zSpeed = Float(Swift.max(1, pr.maxZSpeed)), zAcc = Float(Swift.max(20, pr.maxZAcceleration))
-        let eAcc = Float(Swift.max(100, pr.maxRetractAcceleration))
-        var vmax = [Float](repeating: 0, count: n)
-        for i in 0..<n {
-            acc[i] = Float(Swift.max(50, cfg.acceleration(moves[i].feature, layer: layer)))
-            vmax[i] = Swift.max(0.1, moves[i].feedrate)
-            // A pure Z move (z-hop, layer change) is bound by the Z axis, not by the XY limits.
-            if lens[i] > 1e-6, abs(dirs[i].z) > 0.999 {
-                acc[i] = Swift.min(acc[i], zAcc)
-                vmax[i] = Swift.min(vmax[i], zSpeed)
-            }
-        }
-        // Firmware lets an axis start or stop instantly at up to the jerk speed, so a path begins and ends
-        // at that speed rather than at rest, and each axis may change by up to the jerk at a corner.
-        for i in 0...n {
-            let before = i > 0 && lens[i - 1] > 1e-6, after = i < n && lens[i] > 1e-6
-            if before && after {
-                let vmin = Swift.min(vmax[i - 1], vmax[i])
-                let d = dirs[i] - dirs[i - 1]
-                let dv = Swift.max(abs(d.x), abs(d.y), abs(d.z) * 20)
-                vj[i] = dv < 1e-4 ? vmin : Swift.min(vmin, jerk / dv)
-            } else if after {
-                vj[i] = Swift.min(vmax[i], abs(dirs[i].z) > 0.999 ? 0.4 : jerk)
-            } else if before {
-                vj[i] = Swift.min(vmax[i - 1], abs(dirs[i - 1].z) > 0.999 ? 0.4 : jerk)
-            }
-        }
-        // Look-ahead: a junction can be no faster than the moves either side can accelerate to or brake from.
-        for i in 0..<n where lens[i] > 1e-6 {
-            vj[i + 1] = Swift.min(vj[i + 1], (vj[i] * vj[i] + 2 * acc[i] * lens[i]).squareRoot())
-        }
-        for i in stride(from: n - 1, through: 0, by: -1) where lens[i] > 1e-6 {
-            vj[i] = Swift.min(vj[i], (vj[i + 1] * vj[i + 1] + 2 * acc[i] * lens[i]).squareRoot())
-        }
-        var total = 0.0
-        for i in 0..<n {
-            let v = vmax[i]
-            let l = lens[i]
-            var t: Float
-            if l <= 1e-6 {
-                // Retract / unretract: the extruder starts and stops, so short moves never reach full speed.
-                let d = abs(moves[i].e)
-                if d <= 0 { t = 0 }
-                else if v * v / eAcc >= d { t = 2 * (d / eAcc).squareRoot() }
-                else { t = d / v + v / eAcc }
-            } else {
-                let a = acc[i]
-                let v0 = Swift.min(vj[i], v), v1 = Swift.min(vj[i + 1], v)
-                let da = (v * v - v0 * v0) / (2 * a), dd = (v * v - v1 * v1) / (2 * a)
-                if da + dd <= l {
-                    t = (v - v0) / a + (v - v1) / a + (l - da - dd) / v
-                } else {
-                    let vp = Swift.max(Swift.max(v0, v1), ((2 * a * l + v0 * v0 + v1 * v1) / 2).squareRoot())
-                    t = (vp - v0) / a + (vp - v1) / a
-                    if t <= 0 { t = 2 * l / Swift.max(0.1, v0 + v1) }
-                }
-            }
-            moves[i].duration = t
-            total += Double(t)
-        }
+        var durations = [Float]()
+        let total = MotionPlanner.plan(blocks, limits: limits, durations: &durations)
+        for i in 0..<n { moves[i].duration = durations[i] }
         return total
     }
 

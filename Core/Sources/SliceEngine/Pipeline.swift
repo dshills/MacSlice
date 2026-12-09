@@ -443,11 +443,39 @@ struct SlicePipeline {
         guard !layers.isEmpty else { throw SliceError.nothingToPrint }
         for i in 0..<layers.count { layers[i].index = i }
         let stats = ToolPlanner.statistics(layers: layers, cfg: cfg)
+        warnings.append(contentsOf: MultiMaterial.warnings(layers: layers, stats: stats, settings: settings))
         progress(SliceProgress(stage: "Done", fraction: 1))
         return SliceResult(layers: layers, stats: stats, settings: settings, warnings: warnings)
     }
 
     // MARK: Stage 2
+
+    /// Shrinks the first layer by `d` to offset the squash against the bed, without erasing anything.
+    ///
+    /// A plain inward offset removes every feature narrower than `2·d` and leaves anything narrower than
+    /// `minWidth + 2·d` thinner than a printable line; it also cuts a sharp tip back by far more than `d`.
+    /// Those parts (fins, tabs, sharp points) are put back at their modelled size: a thin feature holds
+    /// little plastic to squash out, and printing it is better than losing it.
+    static func compensateElephantFoot(_ outline: Region, by d: Double, minWidth: Double) -> Region {
+        let shrunk = outline.offset(-d)
+        if shrunk.isEmpty || shrunk.area() < 1e-4 { return outline }
+        // What is still at least a line wide after shrinking, grown back to the modelled boundary.
+        let solid = shrunk.opened(minWidth / 2)
+        if solid.isEmpty { return outline }
+        let slack = 0.02
+        let thin = outline.subtracting(solid.offset(d + slack))
+        // Ordinary convex corners also lose a sliver to the opening; only real features are restored.
+        let minArea = Swift.max(0.1, 2 * d * d)
+        var restored: [Polygon] = []
+        for isl in buildIslands(thin.polygons(tolerance: 0.005, minArea: 1e-4)) where isl.area >= minArea {
+            restored.append(isl.outer)
+            restored.append(contentsOf: isl.holes)
+        }
+        if restored.isEmpty { return shrunk }
+        // Grow each restored part back through the shrunk band so it joins the body it belongs to.
+        let patch = Region(polygons: restored).offset(d + slack).intersection(outline)
+        return shrunk.union(patch).normalized()
+    }
 
     static func buildGeom(loops: [Polygon], layer: Int, height: Double, cfg: Cfg, spiralLayer: Bool,
                           exclude: Region? = nil) -> LayerGeom {
@@ -458,8 +486,7 @@ struct SlicePipeline {
         if outline.isEmpty { return g }
         // On a raft the first object layer is not squashed against the bed, so there is nothing to compensate.
         if layer == 0 && cfg.p.elephantFootCompensation > 0 && !(cfg.p.raftLayers > 0 && !cfg.p.spiralVase) {
-            let shrunk = outline.offset(-cfg.p.elephantFootCompensation)
-            if !shrunk.isEmpty { outline = shrunk }
+            outline = compensateElephantFoot(outline, by: cfg.p.elephantFootCompensation, minWidth: cfg.nozzle)
         }
         let polys = outline.polygons(minArea: 0.01)
         guard !polys.isEmpty else { return g }

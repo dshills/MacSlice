@@ -157,6 +157,10 @@ struct AppCommands: Commands {
         }
 
         CommandGroup(replacing: .saveItem) {
+            // Replacing this group drops the system's Close item, so put it back. `performClose`
+            // goes through the window's "should close?" check, which asks about unsaved changes.
+            Button("Close") { (NSApp.keyWindow ?? NSApp.mainWindow ?? state.mainWindow)?.performClose(nil) }
+                .keyboardShortcut("w", modifiers: .command)
             Button("Save") { state.save() }
                 .keyboardShortcut("s", modifiers: .command)
             Button("Save As…") { state.saveAs() }

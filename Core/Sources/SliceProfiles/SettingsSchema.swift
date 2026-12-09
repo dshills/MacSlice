@@ -312,7 +312,9 @@ private func buildEntries() -> [Entry] {
     b.number("wipeTowerWidth", \.process.wipeTowerWidth, "Wipe tower width", unit: "mm", 10...200, step: 1, advanced: true,
              "Width of the wipe tower. A wider tower is more stable on tall prints but takes more bed space.")
     b.number("purgeVolume", \.process.purgeVolume, "Purge volume", unit: "mm³", 0...1000, step: 5, advanced: true,
-             "Filament pushed out after each change to flush the previous colour. Raise it if colours bleed into each other, especially dark to light.")
+             "Filament pushed out after each automatic change to flush the previous colour. Raise it if colours bleed into each other, especially dark to light. Every change costs this much filament and the time to melt it, so it adds up on prints that change filament on every layer.")
+    b.number("manualPurgeVolume", \.process.manualPurgeVolume, "Prime after manual swap", unit: "mm³", 0...1000, step: 5, advanced: true,
+             "Filament pushed out on the wipe tower after a manual filament swap. The printer's own change routine has already flushed the old colour, so a small amount is enough to get the nozzle flowing again.")
 
     b.section(.process, "Output")
     b.toggle("arcFitting", \.process.arcFitting, "Arc fitting", advanced: true,
@@ -450,6 +452,10 @@ private func buildEntries() -> [Entry] {
            "Commands run after the print: retract, move away, and switch off heaters, fan and motors.")
     b.text("toolChangeGCode", \.printer.toolChangeGCode, "Filament change G-code", multiline: true, advanced: true,
            "Commands run at every filament change. Leave empty to send T{tool}. Use M600 for a manual swap on a single-extruder printer. Placeholders: {tool}, {previous_tool}, {nozzle_temp}.")
+    b.number("filamentChangeTime", \.printer.filamentChangeTime, "Filament change time", unit: "s", 0...600, step: 1, advanced: true,
+             "How long one automatic filament change takes. Only used for the time estimate.")
+    b.number("manualFilamentChangeTime", \.printer.manualFilamentChangeTime, "Manual swap time", unit: "s", 0...3600, step: 5, advanced: true,
+             "How long one manual filament swap takes, when the filament change G-code pauses for you (for example M600). Only used for the time estimate.")
 
     return b.entries
 }

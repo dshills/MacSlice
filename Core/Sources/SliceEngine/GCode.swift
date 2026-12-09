@@ -108,15 +108,17 @@ struct GCodeEmitter {
         for line in Calibration.headerLines(maxZ: stats.maxZ, cfg: cfg) { o.line(line) }
         o.line("")
 
-        // Start sequence. Temperatures are those of the slot the print starts with (slot 1 unless
-        // the first layer needs another one).
+        // Start sequence. Nozzle temperatures are those of the slot the print starts with (slot 1
+        // unless the first layer needs another one). The bed keeps one temperature for the whole
+        // print: that of the filament covering most of the first layer (see `MultiMaterial.bedSlot`).
         let firstSlot = Int(result.layers.first?.moves.first?.tool ?? 0)
         let fil = s.filament(slot: firstSlot)
+        let bedFil = s.filament(slot: MultiMaterial.bedSlot(layers: result.layers, settings: s))
         let vars: [String: String] = [
             "nozzle_temp": fmt(fil.nozzleTemp, 0),
             "nozzle_temp_first_layer": fmt(fil.nozzleTempFirstLayer, 0),
-            "bed_temp": fmt(pr.heatedBed ? fil.bedTemp : 0, 0),
-            "bed_temp_first_layer": fmt(pr.heatedBed ? fil.bedTempFirstLayer : 0, 0),
+            "bed_temp": fmt(pr.heatedBed ? bedFil.bedTemp : 0, 0),
+            "bed_temp_first_layer": fmt(pr.heatedBed ? bedFil.bedTempFirstLayer : 0, 0),
             "bed_width": fmt(pr.bedWidth, 1),
             "bed_depth": fmt(pr.bedDepth, 1),
             "max_z": fmt(pr.maxHeight, 1),
@@ -136,13 +138,13 @@ struct GCodeEmitter {
         let start = Self.substitute(pr.startGCode, vars)
         let upper = start.uppercased()
         // If the user's start G-code does not heat, do it for them.
-        if pr.heatedBed, fil.bedTempFirstLayer > 0, !upper.contains("M140"), !upper.contains("M190") {
-            o.line("M140 S\(fmt(fil.bedTempFirstLayer, 0)) ; set bed temperature")
+        if pr.heatedBed, bedFil.bedTempFirstLayer > 0, !upper.contains("M140"), !upper.contains("M190") {
+            o.line("M140 S\(fmt(bedFil.bedTempFirstLayer, 0)) ; set bed temperature")
         }
         if !upper.contains("M104") && !upper.contains("M109") {
             o.line("M104 S\(fmt(fil.nozzleTempFirstLayer, 0)) ; set nozzle temperature")
-            if pr.heatedBed, fil.bedTempFirstLayer > 0, !upper.contains("M190") {
-                o.line("M190 S\(fmt(fil.bedTempFirstLayer, 0)) ; wait for bed")
+            if pr.heatedBed, bedFil.bedTempFirstLayer > 0, !upper.contains("M190") {
+                o.line("M190 S\(fmt(bedFil.bedTempFirstLayer, 0)) ; wait for bed")
             }
             o.line("M109 S\(fmt(fil.nozzleTempFirstLayer, 0)) ; wait for nozzle")
         }
@@ -164,7 +166,7 @@ struct GCodeEmitter {
         // A change template without {tool} (for example M600) means filament is swapped by hand on a
         // single extruder: the printer never sees a T command, not even the first one.
         let changeTemplate = pr.toolChangeGCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        let manualSwap = !changeTemplate.isEmpty && !changeTemplate.contains("{tool}")
+        let manualSwap = pr.manualFilamentChange
         var curTool = firstSlot
         if !manualSwap, stats.toolChangeCount > 0 || curTool != 0 { o.line("T\(curTool) ; first filament slot") }
         if fil.pressureAdvance > 0 { setPressureAdvance(fil.pressureAdvance, slot: manualSwap ? 0 : curTool) }
@@ -223,8 +225,8 @@ struct GCodeEmitter {
                     o.line("M104 S\(fmt(loaded.nozzleTemp, 0)) ; nozzle temperature after first layer")
                     curNozzleTemp = loaded.nozzleTemp
                 }
-                if pr.heatedBed, abs(fil.bedTemp - fil.bedTempFirstLayer) >= 1 {
-                    o.line("M140 S\(fmt(fil.bedTemp, 0)) ; bed temperature after first layer")
+                if pr.heatedBed, abs(bedFil.bedTemp - bedFil.bedTempFirstLayer) >= 1 {
+                    o.line("M140 S\(fmt(bedFil.bedTemp, 0)) ; bed temperature after first layer")
                 }
             }
             // Calibration sweep: announce (and apply) the value when a layer enters a new band.

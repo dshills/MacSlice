@@ -139,7 +139,8 @@ private func makePrinter(id: String, name: String, vendor: String,
     p.maxPrintSpeed = limits.print
     p.maxTravelSpeed = limits.travel
     p.maxAcceleration = limits.accel
-    // Corner-speed allowance for the time estimate; fast input-shaped machines corner harder.
+    // Classic-jerk corner allowance for the time estimate (Marlin and RepRapFirmware machines; a Klipper
+    // machine is planned with its square corner velocity instead). Without a vendor value this is a guess.
     p.jerk = jerk ?? (limits.accel >= 8000 ? 12 : 9)
     p.maxZSpeed = motion == .bedSlinger ? 12 : 20
     p.maxZAcceleration = 500
@@ -250,23 +251,28 @@ extension ProfileLibrary {
                         limits: Limits(print: 300, travel: 300, accel: 4000),
                         retraction: Retraction(length: 0.7, speed: 35, zHop: 0.2),
                         levelling: marlinProbe,
+                        jerk: 8, zLimits: (40, 200), retractAccel: 2500,   // Prusa's MK4S machine limits
                         notes: "Input-shaper firmware. Generic start sequence; Prusa's own profile probes only the print area."),
             makePrinter(id: "prusa-mini", name: "Original Prusa MINI+", vendor: "Prusa",
                         size: (180, 180, 180), flavor: .marlin, motion: .bedSlinger,
-                        limits: Limits(print: 200, travel: 250, accel: 2500),
+                        limits: Limits(print: 180, travel: 180, accel: 2500),   // Prusa's MINI machine limits
                         retraction: Retraction(length: 3.2, speed: 70, zHop: 0.2),
                         levelling: marlinProbe,
+                        jerk: 8, zLimits: (12, 400), retractAccel: 1250,
                         notes: "Short bowden extruder: retraction is longer than on direct-drive machines."),
             makePrinter(id: "prusa-core-one", name: "Prusa CORE One", vendor: "Prusa",
                         size: (250, 220, 270), flavor: .marlin, motion: .coreXY,
-                        limits: Limits(print: 300, travel: 400, accel: 8000),
+                        limits: Limits(print: 300, travel: 350, accel: 8000),   // travel: Prusa's CORE One axis limit
                         retraction: Retraction(length: 0.7, speed: 35, zHop: 0.2),
-                        levelling: marlinProbe, notes: "Enclosed CoreXY."),
+                        levelling: marlinProbe,
+                        jerk: 10, zLimits: (12, 400), retractAccel: 2500,
+                        notes: "Enclosed CoreXY."),
             makePrinter(id: "prusa-xl", name: "Original Prusa XL (single tool)", vendor: "Prusa",
                         size: (360, 360, 360), flavor: .marlin, motion: .coreXY,
                         limits: Limits(print: 300, travel: 400, accel: 5000),
                         retraction: Retraction(length: 0.8, speed: 35, zHop: 0.2),
                         levelling: marlinProbe,
+                        jerk: 8, zLimits: (12, 200), retractAccel: 1200,
                         notes: "Single-tool configuration only; tool changing is not supported."),
 
             // Creality
@@ -343,9 +349,10 @@ extension ProfileLibrary {
             // Sovol
             makePrinter(id: "sovol-sv06", name: "Sovol SV06", vendor: "Sovol",
                         size: (220, 220, 250), flavor: .marlin, motion: .bedSlinger,
-                        limits: Limits(print: 200, travel: 200, accel: 2000),
+                        limits: Limits(print: 200, travel: 200, accel: 1000),   // Sovol's SV06 machine limits
                         retraction: Retraction(length: 0.8, speed: 40, zHop: 0.2),
-                        levelling: marlinProbe),
+                        levelling: marlinProbe,
+                        jerk: 8, zLimits: (12, 200), retractAccel: 1250),
             makePrinter(id: "sovol-sv08", name: "Sovol SV08", vendor: "Sovol",
                         size: (350, 350, 345), flavor: .klipper, motion: .coreXY,
                         limits: Limits(print: 700, travel: 700, accel: 20000),
