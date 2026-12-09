@@ -104,7 +104,12 @@ targets:
           if [ -x "$SRC" ]; then
             mkdir -p "$DST_DIR"
             cp -f "$SRC" "$DST_DIR/macslice"
-            codesign --force --sign - "$DST_DIR/macslice" 2>/dev/null || true
+            # Sign the helper with the identity the app is built with (ad-hoc when there is none), and
+            # with the hardened runtime when the app has it, so one signature covers the whole bundle.
+            IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+            RUNTIME=""
+            if [ "${ENABLE_HARDENED_RUNTIME}" = "YES" ]; then RUNTIME="--options runtime"; fi
+            codesign --force --sign "$IDENTITY" $RUNTIME --identifier com.macslice.cli "$DST_DIR/macslice"
           else
             echo "warning: macslice CLI was not built; MCP stdio config will not work"
           fi
