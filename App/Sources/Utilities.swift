@@ -177,3 +177,77 @@ struct WindowAccessor: NSViewRepresentable {
         DispatchQueue.main.async { [weak nsView] in onWindow(nsView?.window) }
     }
 }
+
+// MARK: - Typed sums
+
+/// Evaluates what a person types into a value pill: a number, or a sum with + − × ÷ and brackets.
+/// A decimal comma is accepted, and a trailing unit ("12.5 mm", "40%") is ignored.
+enum MathExpression {
+    static func evaluate(_ source: String) -> Double? {
+        var text = source.replacingOccurrences(of: ",", with: ".")
+            .replacingOccurrences(of: "×", with: "*")
+            .replacingOccurrences(of: "÷", with: "/")
+            .replacingOccurrences(of: "−", with: "-")
+        // Drop a trailing unit: everything after the last digit, bracket or point that is not an operator.
+        while let last = text.last, !(last.isNumber || last == ")" || last == ".") { text.removeLast() }
+        var parser = Parser(scalars: Array(text.unicodeScalars.filter { !$0.properties.isWhitespace }))
+        guard let value = parser.sum(), parser.isAtEnd, value.isFinite else { return nil }
+        return value
+    }
+
+    private struct Parser {
+        let scalars: [Unicode.Scalar]
+        var index = 0
+
+        var isAtEnd: Bool { index >= scalars.count }
+
+        private mutating func eat(_ c: Unicode.Scalar) -> Bool {
+            guard index < scalars.count, scalars[index] == c else { return false }
+            index += 1
+            return true
+        }
+
+        mutating func sum() -> Double? {
+            guard var value = product() else { return nil }
+            while true {
+                if eat("+") {
+                    guard let rhs = product() else { return nil }
+                    value += rhs
+                } else if eat("-") {
+                    guard let rhs = product() else { return nil }
+                    value -= rhs
+                } else {
+                    return value
+                }
+            }
+        }
+
+        private mutating func product() -> Double? {
+            guard var value = factor() else { return nil }
+            while true {
+                if eat("*") {
+                    guard let rhs = factor() else { return nil }
+                    value *= rhs
+                } else if eat("/") {
+                    guard let rhs = factor(), rhs != 0 else { return nil }
+                    value /= rhs
+                } else {
+                    return value
+                }
+            }
+        }
+
+        private mutating func factor() -> Double? {
+            if eat("-") { return factor().map { -$0 } }
+            if eat("+") { return factor() }
+            if eat("(") {
+                guard let value = sum(), eat(")") else { return nil }
+                return value
+            }
+            let start = index
+            while index < scalars.count, ("0"..."9").contains(scalars[index]) || scalars[index] == "." { index += 1 }
+            guard index > start else { return nil }
+            return Double(String(String.UnicodeScalarView(scalars[start..<index])))
+        }
+    }
+}

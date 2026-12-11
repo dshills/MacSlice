@@ -135,6 +135,12 @@ final class AppState: ObservableObject {
     private var playbackTask: Task<Void, Never>?
     private var pendingSwitchToPreview = false
     private var sliceWaiters: [CheckedContinuation<SliceResult, Error>] = []
+    private struct InteractiveEdit {
+        let before: ProjectModel
+        let selection: Set<UUID>
+        var actionName: String?
+    }
+    private var interactiveEdit: InteractiveEdit?
     private var dragOrigin: [UUID: Vec3]?
     private var dragSnapshot: ProjectModel?
     private var boundsCache: [UUID: BoundsEntry] = [:]
@@ -287,12 +293,31 @@ final class AppState: ObservableObject {
         let settingsChanged = before.settings != new.settings
         guard objectsChanged || settingsChanged else { return }
         project = new
-        registerUndo(restoring: before, selection: beforeSelection, actionName: actionName)
+        if interactiveEdit != nil {
+            // One undo step for the whole scrub, registered when it ends.
+            interactiveEdit?.actionName = actionName
+        } else {
+            registerUndo(restoring: before, selection: beforeSelection, actionName: actionName)
+        }
         pruneSelection()
         documentDidChange(objects: objectsChanged, settings: settingsChanged)
         if before.objects.isEmpty && !new.objects.isEmpty {
             viewport.frameAll(objectsOnly: false, animated: true)
         }
+    }
+
+    /// Starts a run of edits that should undo as one step, such as scrubbing a value pill.
+    func beginInteractiveEdit() {
+        guard interactiveEdit == nil else { return }
+        interactiveEdit = InteractiveEdit(before: project, selection: selection)
+    }
+
+    /// Ends the run started by `beginInteractiveEdit`, registering a single undo step if anything changed.
+    func endInteractiveEdit() {
+        guard let run = interactiveEdit else { return }
+        interactiveEdit = nil
+        guard let name = run.actionName else { return }
+        registerUndo(restoring: run.before, selection: run.selection, actionName: name)
     }
 
     private static func sameObjects(_ a: [SceneObject], _ b: [SceneObject]) -> Bool {

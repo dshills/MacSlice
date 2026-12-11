@@ -346,10 +346,12 @@ final class MetalRenderer {
             let c = srgbToLinear(SIMD3(r, g, b))
             return SIMD4(c.x, c.y, c.z, 1)
         }
-        let bgTop = scene.isDark ? lin(0.165, 0.172, 0.190) : lin(0.955, 0.960, 0.970)
-        let bgBottom = scene.isDark ? lin(0.085, 0.088, 0.098) : lin(0.800, 0.815, 0.845)
-        let bedColor = scene.isDark ? lin(0.235, 0.245, 0.265) : lin(0.890, 0.900, 0.918)
-        let gridColor = scene.isDark ? lin(0.420, 0.440, 0.480) : lin(0.610, 0.640, 0.700)
+        // Lathe viewport backdrop: a radial wash from `bgTop` at the centre to `bgBottom` at the edges
+        // (#1B2029 → #12151B on Architectural Slate, #FAFBFD → #EEF1F5 on Swiss Drafting Paper).
+        let bgTop = scene.isDark ? lin(0.106, 0.125, 0.161) : lin(0.980, 0.984, 0.992)
+        let bgBottom = scene.isDark ? lin(0.071, 0.082, 0.106) : lin(0.933, 0.945, 0.961)
+        let bedColor = scene.isDark ? lin(0.125, 0.146, 0.186) : lin(1.000, 1.000, 1.000)
+        let gridColor = scene.isDark ? lin(0.215, 0.248, 0.305) : lin(0.800, 0.830, 0.875)
 
         var u: [SIMD4<Float>] = []
         u.reserveCapacity(64)
@@ -666,7 +668,7 @@ final class MetalRenderer {
         // build volume wireframe
         if volumeKey == nil || volumeKey! != (scene.bed, scene.isDark) {
             let a: Float = scene.isDark ? 0.30 : 0.42
-            let c = scene.isDark ? srgbToLinear(SIMD3(0.62, 0.66, 0.74)) : srgbToLinear(SIMD3(0.45, 0.50, 0.60))
+            let c = scene.isDark ? srgbToLinear(SIMD3(0.545, 0.592, 0.667)) : srgbToLinear(SIMD3(0.357, 0.404, 0.478))
             let verts = HelperGeometry.volumeLines(bed: scene.bed, color: SIMD4(c.x, c.y, c.z, a))
             volumeBuffer = verts.isEmpty ? nil : device.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<ColorVertex>.stride,
                                                                    options: .storageModeShared)

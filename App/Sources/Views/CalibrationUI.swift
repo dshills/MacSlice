@@ -64,7 +64,7 @@ struct CalibrationSheet: View {
             HStack(spacing: 12) {
                 Image(systemName: "ruler")
                     .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(Lathe.linear)
                     .frame(width: 36)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
@@ -143,24 +143,26 @@ struct CalibrationBanner: View {
         if let sweep = process.calibrationSweepDescription {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "ruler")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Lathe.angular)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Calibration: \(process.calibration.displayName)")
-                        .font(.callout.weight(.semibold))
+                        .font(.system(size: 12, weight: .semibold))
                     Text(sweep)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Lathe.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 Button("Turn Off") { state.turnOffCalibration() }
-                    .controlSize(.small)
+                    .buttonStyle(LatheQuietButtonStyle(tint: Lathe.angular))
                     .help("Print normally again: stop changing the value up the print")
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(Lathe.angular.opacity(0.10), in: RoundedRectangle(cornerRadius: Lathe.pillRadius, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
         }
     }
 }

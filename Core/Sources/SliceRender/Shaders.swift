@@ -68,10 +68,10 @@ vertex BgOut bg_vertex(uint vid [[vertex_id]]) {
 }
 
 fragment float4 bg_fragment(BgOut in [[stage_in]], constant Frame& F [[buffer(1)]]) {
-    float t = smoothstep(0.0, 1.0, in.uv.y);
-    float3 c = mix(F.bgBottom.rgb, F.bgTop.rgb, t);
-    float2 d = in.uv - float2(0.5, 0.55);
-    c *= 1.0 - 0.10 * dot(d, d);
+    // Radial wash: bgTop at the centre of the view, bgBottom at its corners.
+    float2 d = (in.uv - float2(0.5, 0.52)) * float2(1.0, 0.86);
+    float t = smoothstep(0.05, 0.62, length(d));
+    float3 c = mix(F.bgTop.rgb, F.bgBottom.rgb, t);
     c += (hash21(in.position.xy) - 0.5) / 255.0;
     return float4(c, 1.0);
 }

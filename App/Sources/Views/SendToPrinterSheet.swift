@@ -107,7 +107,7 @@ struct SendToPrinterSheet: View {
                     Label("The print starts as soon as the file arrives. Make sure the bed is clear and the right filament is loaded.",
                           systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Lathe.angular)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -158,11 +158,11 @@ struct SendToPrinterSheet: View {
             Label(result.printStarted ? "Uploaded \(result.remotePath) and started the print."
                                       : "Uploaded \(result.remotePath). Start the print at the printer when you are ready.",
                   systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(Lathe.safe)
                 .fixedSize(horizontal: false, vertical: true)
         case .failed(let message):
             Label(message, systemImage: "xmark.octagon.fill")
-                .foregroundStyle(.red)
+                .foregroundStyle(Lathe.removed)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }

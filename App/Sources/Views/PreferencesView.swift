@@ -74,7 +74,7 @@ private struct AIPreferences: View {
                 LabeledContent("Status") {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(mcp.isRunning ? Color.green : Color.secondary.opacity(0.5))
+                            .fill(mcp.isRunning ? Lathe.safe : Lathe.secondary.opacity(0.5))
                             .frame(width: 8, height: 8)
                         Text(mcp.isRunning ? "Running" : (mcp.isEnabled ? "Not running" : "Off"))
                     }
@@ -105,7 +105,7 @@ private struct AIPreferences: View {
                 }
                 if let error = mcp.lastError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Lathe.removed)
                         .font(.callout)
                 }
                 if let date = mcp.lastActivityDate {
@@ -134,7 +134,7 @@ private struct AIPreferences: View {
                 if !mcp.hasBundledCLI {
                     Label("The command-line tool was not found inside this copy of the app.", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Lathe.angular)
                 }
             }
 

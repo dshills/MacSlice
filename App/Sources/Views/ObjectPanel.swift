@@ -42,30 +42,15 @@ struct SettingValueControl: View {
     var body: some View {
         switch (descriptor.kind, value) {
         case (.number(let lo, let hi, let step), .number(let number)?):
-            HStack(spacing: 4) {
-                NumberField(value: number, decimals: Fmt.decimals(forStep: step), step: step, width: 56) { v in
-                    apply(.number(v))
-                }
-                unit
-                Stepper("", value: Binding(get: { number }, set: { v in
-                    _ = apply(.number((min(hi, max(lo, v)) * 10000).rounded() / 10000))
-                }), step: step)
-                .labelsHidden()
-                .controlSize(.small)
-                .accessibilityLabel(descriptor.label)
+            NumberField(value: number, decimals: Fmt.decimals(forStep: step), step: step, width: 56,
+                        unit: descriptor.unit, bounds: lo...max(lo, hi), label: descriptor.label) { v in
+                apply(.number(v))
             }
         case (.integer(let lo, let hi), .integer(let number)?):
-            HStack(spacing: 4) {
-                NumberField(value: Double(number), decimals: 0, step: 1, width: 56) { v in
-                    guard v == v.rounded() else { return false }
-                    return apply(.integer(Int(v)))
-                }
-                unit
-                Stepper("", value: Binding(get: { number }, set: { _ = apply(.integer(min(hi, max(lo, $0)))) }),
-                        in: lo...max(lo, hi))
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .accessibilityLabel(descriptor.label)
+            NumberField(value: Double(number), decimals: 0, step: 1, width: 56, unit: descriptor.unit,
+                        bounds: Double(lo)...Double(max(lo, hi)), label: descriptor.label) { v in
+                guard v == v.rounded() else { return false }
+                return apply(.integer(Int(v)))
             }
         case (.toggle, .bool(let flag)?):
             Toggle(descriptor.label, isOn: Binding(get: { flag }, set: { _ = apply(.bool($0)) }))
@@ -82,16 +67,7 @@ struct SettingValueControl: View {
             .controlSize(.small)
             .fixedSize()
         default:
-            Text("–").foregroundStyle(.tertiary)
-        }
-    }
-
-    @ViewBuilder
-    private var unit: some View {
-        if !descriptor.unit.isEmpty {
-            Text(descriptor.unit)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Text("–").foregroundStyle(Lathe.faint)
         }
     }
 }
@@ -126,9 +102,10 @@ struct ObjectPropertiesPanel: View {
     var body: some View {
         if let object = state.primarySelection {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Object")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                Hairline()
+                    .padding(.horizontal, -12)
+                    .padding(.bottom, 4)
+                LedgerHeader(title: "Object", symbol: "cube")
 
                 propertyRow("Type") {
                     Picker("Type", selection: Binding(get: { object.role }, set: { state.setRole($0) })) {
@@ -163,8 +140,8 @@ struct ObjectPropertiesPanel: View {
                     }
                 } else {
                     Text(object.role.explanation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Lathe.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -194,9 +171,9 @@ struct ObjectPropertiesPanel: View {
     private func propertyRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
         HStack(spacing: 6) {
             Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 52, alignment: .leading)
+                .font(Lathe.rowFont)
+                .foregroundStyle(Lathe.secondary)
+                .frame(width: 58, alignment: .leading)
             control()
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -208,10 +185,7 @@ struct ObjectPropertiesPanel: View {
         let unused = fields.filter { $0.value(in: object.overrides) == nil }
 
         HStack(spacing: 6) {
-            Text(object.role == .modifier ? "Inside This Volume" : "Overrides")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer()
+            LedgerHeader(title: object.role == .modifier ? "Inside This Volume" : "Overrides")
             Menu {
                 ForEach(unused) { field in
                     Button(field.descriptor.label) { state.addOverride(field) }
@@ -234,8 +208,8 @@ struct ObjectPropertiesPanel: View {
             Text(object.role == .modifier
                  ? "Add an infill override to change the infill where this volume overlaps a model."
                  : "Uses the project's process settings.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 11))
+                .foregroundStyle(Lathe.faint)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             ForEach(active) { field in
@@ -254,7 +228,8 @@ private struct OverrideRow: View {
         let descriptor = field.descriptor
         HStack(spacing: 4) {
             Text(descriptor.label)
-                .font(.caption)
+                .font(Lathe.rowFont)
+                .foregroundStyle(Lathe.ink)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
@@ -263,7 +238,8 @@ private struct OverrideRow: View {
                 state.removeOverride(field)
             } label: {
                 Image(systemName: "minus.circle.fill")
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Lathe.secondary)
             }
             .buttonStyle(.plain)
             .help("Remove this override")
@@ -306,11 +282,12 @@ struct FilamentUsageView: View {
                         Image(nsImage: slotBadgeImage(hex: row.hex, number: row.id + 1, diameter: 14))
                             .frame(width: 16)
                         Text(row.name)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Lathe.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 6)
                         Text(Fmt.weight(grams: row.grams))
+                            .font(Lathe.monoFont)
                             .monospacedDigit()
                             .lineLimit(1)
                     }
@@ -322,16 +299,17 @@ struct FilamentUsageView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .frame(width: 16)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Lathe.secondary)
                         Text("Filament changes")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Lathe.secondary)
                         Spacer(minLength: 6)
                         Text("\(stats.toolChangeCount)")
+                            .font(Lathe.monoFont)
                             .monospacedDigit()
                     }
                 }
             }
-            .font(.caption)
+            .font(Lathe.rowFont)
         }
     }
 }

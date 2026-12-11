@@ -3,31 +3,49 @@ import SliceIO
 import SliceKit
 import SliceRender
 
+/// One window, split the Lathe way: the ledger on the left at about a third of the width,
+/// the full-bleed viewport on the right.
 struct ContentView: View {
     @EnvironmentObject private var state: AppState
     @EnvironmentObject private var mcp: MCPController
     @Environment(\.undoManager) private var undoManager
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @AppStorage("ui.showInspector") private var showInspector = true
+    @AppStorage("ui.showLedger") private var showLedger = true
+    /// True for one pass after the ledger is shown again: a split view gives a returning pane
+    /// its minimum width, so the minimum is briefly the full ledger width.
+    @State private var reopeningLedger = false
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            SidebarView()
-                .navigationSplitViewColumnWidth(min: 230, ideal: 260, max: 360)
-        } detail: {
-            ViewportContainer()
-                .inspector(isPresented: $showInspector) {
-                    InspectorView()
-                        .inspectorColumnWidth(min: 300, ideal: 336, max: 460)
+        GeometryReader { geo in
+            let ledgerWidth = max(300, geo.size.width * 0.32)
+            HSplitView {
+                if showLedger {
+                    LedgerView()
+                        .frame(minWidth: reopeningLedger ? ledgerWidth : 300,
+                               idealWidth: max(300, geo.size.width * 0.31),
+                               maxWidth: ledgerWidth)
                 }
+                ViewportContainer()
+                    .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
+        .onChange(of: showLedger) { _, shown in
+            guard shown else { return }
+            reopeningLedger = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { reopeningLedger = false }
+        }
+        .background(Lathe.window)
+        .tint(Lathe.linear)
         .documentWindowChrome()
         .navigationSubtitle(state.windowSubtitle)
         .toolbar {
-            MainToolbar(state: state, mcp: mcp, showInspector: $showInspector)
+            MainToolbar(state: state, mcp: mcp, showLedger: $showLedger)
         }
+        .toolbarBackground(Lathe.window, for: .windowToolbar)
+        .toolbarBackground(.visible, for: .windowToolbar)
         .background(WindowAccessor { window in
             if state.mainWindow !== window { state.mainWindow = window }
+            window?.backgroundColor = .latheWindow
+            window?.titlebarSeparatorStyle = .line
         })
         .onAppear { state.undoManager = undoManager }
         .calibrationSheet()
@@ -49,10 +67,17 @@ struct ContentView: View {
 struct MainToolbar: ToolbarContent {
     @ObservedObject var state: AppState
     @ObservedObject var mcp: MCPController
-    @Binding var showInspector: Bool
+    @Binding var showLedger: Bool
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
+            Button {
+                showLedger.toggle()
+            } label: {
+                Label("Ledger", systemImage: "sidebar.leading")
+            }
+            .help("Show or hide the ledger (⌃⌘S)")
+
             Button {
                 state.presentImportPanel()
             } label: {
@@ -137,13 +162,6 @@ struct MainToolbar: ToolbarContent {
             .disabled(!state.canExportGCode)
 
             SendToPrinterButton(state: state)
-
-            Button {
-                showInspector.toggle()
-            } label: {
-                Label("Settings", systemImage: "sidebar.trailing")
-            }
-            .help("Show or hide print settings")
         }
     }
 }
@@ -158,8 +176,9 @@ private struct SliceToolbarControl: View {
                     .progressViewStyle(.circular)
                     .controlSize(.small)
                 Text("\(Int((state.sliceProgress * 100).rounded()))%")
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(Lathe.captionMono)
+                    .monospacedDigit()
+                    .foregroundStyle(Lathe.secondary)
                     .frame(minWidth: 34, alignment: .trailing)
                 Button {
                     state.cancelSlice()
@@ -179,9 +198,10 @@ private struct SliceToolbarControl: View {
                 Label(state.isSliceCurrent ? "Sliced" : "Slice",
                       systemImage: state.isSliceCurrent ? "checkmark.circle.fill" : "square.stack.3d.up.fill")
                     .labelStyle(.titleAndIcon)
+                    .foregroundStyle(Lathe.onAccent)
             }
             .buttonStyle(.borderedProminent)
-            .tint(state.isSliceCurrent ? .green : .accentColor)
+            .tint(state.isSliceCurrent ? Lathe.safe : Lathe.linear)
             .help(state.isSliceCurrent ? "The slice is up to date. Click to slice again (⌘R)" : "Slice the build plate (⌘R)")
             .disabled(!state.hasPrintableObjects)
         }
@@ -200,13 +220,13 @@ private struct AIStatusButton: View {
         } label: {
             HStack(spacing: 5) {
                 Circle()
-                    .fill(mcp.isRunning ? Color.green : Color.secondary.opacity(0.5))
+                    .fill(mcp.isRunning ? Lathe.safe : Lathe.secondary.opacity(0.5))
                     .frame(width: 7, height: 7)
                     .scaleEffect(pulse ? 1.9 : 1)
-                    .shadow(color: pulse ? .green.opacity(0.9) : .clear, radius: pulse ? 5 : 0)
+                    .shadow(color: pulse ? Lathe.safe.opacity(0.9) : .clear, radius: pulse ? 5 : 0)
                 Image(systemName: "sparkles")
                 Text("AI")
-                    .font(.callout.weight(.medium))
+                    .font(.system(size: 12, weight: .medium))
             }
             .padding(.horizontal, 4)
         }
@@ -221,14 +241,14 @@ private struct AIStatusButton: View {
                 Label(mcp.isRunning ? "MCP server running" : "MCP server off",
                       systemImage: mcp.isRunning ? "checkmark.circle.fill" : "pause.circle")
                     .font(.headline)
-                    .foregroundStyle(mcp.isRunning ? .green : .secondary)
+                    .foregroundStyle(mcp.isRunning ? Lathe.safe : Lathe.secondary)
                 if mcp.isRunning {
                     Text(mcp.endpointURL)
                         .font(.callout.monospaced())
                         .textSelection(.enabled)
                 }
                 if let error = mcp.lastError {
-                    Text(error).font(.callout).foregroundStyle(.red)
+                    Text(error).font(.callout).foregroundStyle(Lathe.removed)
                 }
                 Divider()
                 if let date = mcp.lastActivityDate {

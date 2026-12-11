@@ -8,8 +8,8 @@ A native macOS slicer for FDM 3D printers. Swift, SwiftUI and Metal, with its ow
 
 | Prepare | Layer view |
 | --- | --- |
-| ![Four models on the Prusa MK3S bed in Prepare, with the transform panel and settings inspector](docs/screenshots/prepare.jpg) | ![Preview cut at layer 41, showing walls, infill and supports](docs/screenshots/layers.jpg) |
-| Arrange models, pick printer, filament and process presets, and edit settings in the inspector. | Scrub through layers to see walls, infill and supports as they will print. |
+| ![Four models on the Prusa MK3S bed in Prepare, with the plate ledger, transform values and object options on the left](docs/screenshots/prepare.jpg) | ![Preview cut at layer 41, showing walls, infill and supports](docs/screenshots/layers.jpg) |
+| Arrange models, pick printer, filament and process presets, and edit every value in the ledger on the left. | Scrub through layers to see walls, infill and supports as they will print. |
 
 **Paint-on supports.** Brush on where supports must go (blue) or must not go (red). The same tool paints seam positions.
 
@@ -43,13 +43,15 @@ cd Core && swift test
 
 There is one window and no wizard. Drop an STL, OBJ or 3MF onto the viewport (or add a built-in shape from the toolbar), and it is sliced in the background. Change any setting and the preview updates.
 
-- **Left:** objects on the plate, with move / rotate / scale / mirror, lay flat, duplicate and auto-arrange.
-- **Centre:** Metal viewport. *Prepare* shows the models and highlights overhangs; *Preview* shows the toolpaths coloured by feature, speed, layer height, width or fan, with a layer slider and a playback scrubber.
-- **Right:** printer, filament and process presets, then every setting grouped and searchable. Edited values get a blue dot and a one-click revert. *Advanced* reveals the expert options.
-- **Export:** the share button writes G-code; the stats card shows time, filament, weight and cost (per filament when more than one is used).
+The window follows the Lathe design language it shares with its companion app MacCad: a ledger on the left at about a third of the width, and a full-bleed viewport on the right.
+
+- **Ledger (left):** the numbered list of objects on the plate, then the printer, filament and process presets, then one of four tabs — *Object* (move / rotate / scale / mirror, type, per-object overrides), *Process*, *Filament* and *Printer* (every setting, grouped and searchable). In Preview the list becomes the toolpath legend and the first tab becomes the print summary. The card at the bottom always shows the state of the slice: time, filament, and whether anything needs attention.
+- **Values:** numbers are pills, cyan for lengths and amber for angles, counts, speeds and temperatures. Drag a pill sideways to change it (⌥ for fine steps, ⇧ for coarse ones), or click it and type a value or a sum such as `20/3`. Edited values get a dot and a one-click revert. *Advanced* reveals the expert options.
+- **Viewport (right):** Metal. *Prepare* shows the models and highlights overhangs; *Preview* shows the toolpaths coloured by feature, speed, layer height, width or fan, with a layer slider and a transport bar that plays the print back against its clock.
+- **Export:** the share button, the print summary and the transport bar all write G-code; the summary shows time, filament, weight and cost (per filament when more than one is used).
 - **Projects:** File ▸ Save writes a `.3mf` holding the models, transforms, settings, per-object options and paint. Other slicers open it as a plain 3MF.
 - **Objects:** each object has a type (model, modifier, support blocker, support enforcer), a filament slot, and optional per-object overrides (walls, infill, seam, speeds, flow). A modifier changes the infill of whatever it overlaps.
-- **Filaments:** *Add Filament* in the inspector adds a slot; assign objects to slots for multi-colour or multi-material prints.
+- **Filaments:** *Add Filament* in the ledger adds a slot; assign objects to slots for multi-colour or multi-material prints.
 - **Paint:** the brush in the toolbar (or View ▸ Paint Supports / Paint Seam) paints where supports must or must not go, and where the seam should or should not sit.
 - **Calibration:** the Calibration menu sets up a temperature tower, pressure-advance tower, retraction test, max-flow tower, flow-rate tiles or first-layer patches, and explains how to read the result.
 - **Send to printer:** set the print server in Settings ▸ Printer Connection (OctoPrint, PrusaLink or Klipper/Moonraker), then use the paper-plane button. The API key is kept in the Keychain.

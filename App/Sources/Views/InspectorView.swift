@@ -2,10 +2,11 @@ import SwiftUI
 import SliceKit
 import SliceProfiles
 
-/// Trailing panel: preset pickers plus every setting rendered from `SettingsSchema`.
-struct InspectorView: View {
+/// The settings half of the ledger: every setting of one category rendered from `SettingsSchema`,
+/// as capitalised sections of hairline-separated rows.
+struct SettingsLedger: View {
     @EnvironmentObject private var state: AppState
-    @State private var category: SettingCategory = .process
+    let category: SettingCategory
     @State private var search = ""
     @State private var collapsed: Set<String> = []
     /// Slot the Filament tab is editing (0 = the main filament).
@@ -13,71 +14,59 @@ struct InspectorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PresetPickers()
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
-
-            Divider()
-
-            VStack(spacing: 8) {
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Lathe.secondary)
                     TextField("Search settings", text: $search)
                         .textFieldStyle(.plain)
+                        .font(Lathe.rowFont)
                     if !search.isEmpty {
                         Button {
                             search = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Lathe.secondary)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Clear search")
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .frame(height: 24)
+                .background(Lathe.window, in: RoundedRectangle(cornerRadius: Lathe.pillRadius, style: .continuous))
 
-                HStack(spacing: 8) {
-                    Picker("Category", selection: $category) {
-                        Text("Process").tag(SettingCategory.process)
-                        Text("Filament").tag(SettingCategory.filament)
-                        Text("Printer").tag(SettingCategory.printer)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .disabled(isSearching)
-
-                    Toggle("Advanced", isOn: $state.showAdvancedSettings)
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .help("Show every setting, including expert options")
-                }
+                Toggle("Advanced", isOn: $state.showAdvancedSettings)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Lathe.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help("Show every setting, including expert options")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.bottom, 8)
 
-            Divider()
+            Hairline()
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     CalibrationBanner()
                     if showsSlotPicker {
                         slotPicker
+                            .padding(.horizontal, 12)
+                            .padding(.top, 10)
                     }
                     let sections = visibleSections
                     if sections.isEmpty {
                         emptyResults
                     }
                     ForEach(sections) { section in
-                        SettingsGroupCard(section: section,
-                                          isCollapsed: !isSearching && collapsed.contains(section.id)) {
+                        SettingsGroup(section: section,
+                                      isCollapsed: !isSearching && collapsed.contains(section.id)) {
                             if collapsed.contains(section.id) {
                                 collapsed.remove(section.id)
                             } else {
@@ -86,7 +75,7 @@ struct InspectorView: View {
                         }
                     }
                 }
-                .padding(12)
+                .padding(.bottom, 10)
                 .environment(\.filamentSlot, editedSlot)
             }
         }
@@ -106,8 +95,8 @@ struct InspectorView: View {
         let slots = state.filamentSlots
         return HStack(spacing: 8) {
             Text("Editing")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11))
+                .foregroundStyle(Lathe.secondary)
             Picker("Filament slot", selection: Binding(get: { editedSlot }, set: { filamentSlot = $0 })) {
                 ForEach(Array(slots.enumerated()), id: \.offset) { index, filament in
                     Label {
@@ -133,14 +122,14 @@ struct InspectorView: View {
         VStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.title2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(Lathe.faint)
             Text(isSearching ? "No settings match “\(search)”" : "No settings")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(Lathe.rowFont)
+                .foregroundStyle(Lathe.secondary)
             if isSearching && !state.showAdvancedSettings {
                 Button("Search advanced settings too") { state.showAdvancedSettings = true }
                     .buttonStyle(.link)
-                    .font(.callout)
+                    .font(Lathe.rowFont)
             }
         }
         .frame(maxWidth: .infinity)
@@ -184,13 +173,36 @@ struct SettingsSection: Identifiable {
 
 // MARK: - Preset pickers
 
-private struct PresetPickers: View {
+/// The three profiles the print is built from: printer, filament(s) and process.
+struct ProfileSection: View {
     @EnvironmentObject private var state: AppState
+    @AppStorage("ui.profileCollapsed") private var isCollapsed = false
 
     var body: some View {
         let settings = state.project.settings
         let base = state.baselineSettings
-        VStack(spacing: 8) {
+        VStack(spacing: 7) {
+            LedgerHeader(title: "Profile", isCollapsed: isCollapsed, toggle: { isCollapsed.toggle() }) {
+                if isCollapsed {
+                    Text(state.windowSubtitle)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Lathe.faint)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            if !isCollapsed {
+                pickers(settings: settings, base: base)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .controlSize(.small)
+    }
+
+    @ViewBuilder
+    private func pickers(settings: PrintSettings, base: PrintSettings) -> some View {
+        Group {
             presetRow(symbol: "printer.fill", title: "Printer",
                       modified: settings.printer != base.printer, category: .printer) {
                 Picker("Printer", selection: printerBinding) {
@@ -219,8 +231,9 @@ private struct PresetPickers: View {
                     } label: {
                         Label("Add Filament", systemImage: "plus.circle")
                     }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Lathe.linear)
                     .help("Add another filament for multi-colour or multi-material prints")
                     Spacer()
                 }
@@ -293,7 +306,7 @@ private struct PresetPickers: View {
                     if slot == 0 { state.resetProfile(.filament) } else { state.resetFilamentSlot(slot) }
                 } label: {
                     Image(systemName: "arrow.uturn.backward.circle.fill")
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(Lathe.linear)
                 }
                 .buttonStyle(.plain)
                 .help("Filament settings differ from the preset. Click to reset them.")
@@ -304,7 +317,7 @@ private struct PresetPickers: View {
                     state.removeFilamentSlot(slot)
                 } label: {
                     Image(systemName: "minus.circle.fill")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Lathe.secondary)
                 }
                 .buttonStyle(.plain)
                 .help("Remove this filament. Objects using it go back to filament 1.")
@@ -322,7 +335,8 @@ private struct PresetPickers: View {
                                     @ViewBuilder picker: () -> P) -> some View {
         HStack(spacing: 8) {
             Image(systemName: symbol)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Lathe.secondary)
                 .frame(width: 18)
                 .accessibilityHidden(true)
             picker()
@@ -333,7 +347,7 @@ private struct PresetPickers: View {
                     state.resetProfile(category)
                 } label: {
                     Image(systemName: "arrow.uturn.backward.circle.fill")
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(Lathe.linear)
                 }
                 .buttonStyle(.plain)
                 .help("\(title) settings differ from the preset. Click to reset them.")
@@ -344,45 +358,36 @@ private struct PresetPickers: View {
     }
 }
 
-// MARK: - Group card
+// MARK: - Section
 
-private struct SettingsGroupCard: View {
+private struct SettingsGroup: View {
     let section: SettingsSection
     let isCollapsed: Bool
     let toggle: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: toggle) {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                    Text(section.title)
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text("\(section.descriptors.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
+            LedgerHeader(title: section.title, isCollapsed: isCollapsed, toggle: toggle) {
+                Text("\(section.descriptors.count)")
+                    .font(Lathe.captionMono)
+                    .monospacedDigit()
+                    .foregroundStyle(Lathe.faint)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(section.title), \(isCollapsed ? "collapsed" : "expanded")")
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 5)
 
             if !isCollapsed {
-                ForEach(section.descriptors) { descriptor in
-                    Divider().padding(.leading, 10)
+                ForEach(Array(section.descriptors.enumerated()), id: \.element.id) { index, descriptor in
+                    if index > 0 {
+                        Hairline().padding(.leading, 12)
+                    }
                     SettingRow(descriptor: descriptor)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
                 }
             }
         }
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .animation(.easeInOut(duration: 0.15), value: isCollapsed)
     }
 }

@@ -31,31 +31,29 @@ struct SettingRow: View {
             HStack(spacing: 6) {
                 labelView(modified: modified)
                 Spacer(minLength: 6)
-                control(value: value)
+                // The reset arrow sits before the control, so controls stay flush right and never shift.
                 if modified {
                     Button {
                         errorText = nil
                         state.resetSetting(descriptor.key, filamentSlot: filamentSlot)
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Lathe.linear)
+                            .frame(width: 16, height: 20)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Reset to the preset value")
                     .accessibilityLabel("Reset \(descriptor.label) to the preset value")
                 }
+                control(value: value)
             }
-            if let slider = sliderConfig, case .number(let number)? = value {
-                Slider(value: Binding(get: { number }, set: { apply(.number(($0 / slider.step).rounded() * slider.step)) }),
-                       in: slider.min...slider.max)
-                    .controlSize(.mini)
-                    .accessibilityLabel(descriptor.label)
-            }
+            .frame(minHeight: 22)
             if let errorText {
                 Text(errorText)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Lathe.removed)
                     .fixedSize(horizontal: false, vertical: true)
                     .transition(.opacity)
             }
@@ -73,23 +71,25 @@ struct SettingRow: View {
     // MARK: Label
 
     private func labelView(modified: Bool) -> some View {
-        HStack(spacing: 4) {
-            if modified {
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 5, height: 5)
-                    .accessibilityLabel("Modified")
-            }
+        HStack(spacing: 5) {
             Text(descriptor.label)
-                .font(.callout)
+                .font(Lathe.rowFont)
+                .foregroundStyle(Lathe.ink)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
+            if modified {
+                Circle()
+                    .fill(Lathe.linear)
+                    .frame(width: 5, height: 5)
+                    .help("Differs from the preset")
+                    .accessibilityLabel("Modified")
+            }
             Button {
                 showHelp.toggle()
             } label: {
                 Image(systemName: "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Lathe.faint)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("About \(descriptor.label)")
@@ -100,8 +100,8 @@ struct SettingRow: View {
                         .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(descriptor.key)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.tertiary)
+                        .font(Lathe.captionMono)
+                        .foregroundStyle(Lathe.secondary)
                         .textSelection(.enabled)
                 }
                 .padding(12)
@@ -112,51 +112,27 @@ struct SettingRow: View {
 
     // MARK: Controls
 
-    private var sliderConfig: (min: Double, max: Double, step: Double)? {
-        guard case .number(let min, let max, let step) = descriptor.kind,
-              descriptor.unit == "%", max - min <= 100, max > min, step > 0 else { return nil }
-        return (min, max, step)
-    }
-
     @ViewBuilder
     private func control(value: SettingValue?) -> some View {
         switch descriptor.kind {
         case .number(let min, let max, let step):
             if case .number(let number)? = value {
-                HStack(spacing: 4) {
-                    NumberField(value: number, decimals: Fmt.decimals(forStep: step), step: step, width: 62) { v in
-                        apply(.number(v))
-                    }
-                    unitLabel
-                    if sliderConfig == nil {
-                        Stepper("", value: Binding(get: { number }, set: { v in
-                            let scale = 10000.0
-                            _ = apply(.number((Swift.min(max, Swift.max(min, v)) * scale).rounded() / scale))
-                        }), step: step)
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .accessibilityLabel(descriptor.label)
-                    }
+                NumberField(value: number, decimals: Fmt.decimals(forStep: step), step: step, width: 62,
+                            unit: descriptor.unit, bounds: min...Swift.max(min, max), label: descriptor.label) { v in
+                    apply(.number(v))
                 }
             } else {
                 unavailable
             }
         case .integer(let min, let max):
             if case .integer(let number)? = value {
-                HStack(spacing: 4) {
-                    NumberField(value: Double(number), decimals: 0, step: 1, width: 62) { v in
-                        guard v == v.rounded() else {
-                            flash("Enter a whole number.")
-                            return false
-                        }
-                        return apply(.integer(Int(v)))
+                NumberField(value: Double(number), decimals: 0, step: 1, width: 62, unit: descriptor.unit,
+                            bounds: Double(min)...Double(Swift.max(min, max)), label: descriptor.label) { v in
+                    guard v == v.rounded() else {
+                        flash("Enter a whole number.")
+                        return false
                     }
-                    unitLabel
-                    Stepper("", value: Binding(get: { number }, set: { _ = apply(.integer(Swift.min(max, Swift.max(min, $0)))) }),
-                            in: min...Swift.max(min, max))
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .accessibilityLabel(descriptor.label)
+                    return apply(.integer(Int(v)))
                 }
             } else {
                 unavailable
@@ -194,7 +170,7 @@ struct SettingRow: View {
                     } label: {
                         Label("\(text.split(whereSeparator: \.isNewline).count) lines", systemImage: "pencil")
                     }
-                    .controlSize(.small)
+                    .buttonStyle(LatheQuietButtonStyle())
                     .help("Edit \(descriptor.label)")
                 } else {
                     InlineTextField(text: text) { apply(.string($0)) }
@@ -206,18 +182,8 @@ struct SettingRow: View {
         }
     }
 
-    @ViewBuilder
-    private var unitLabel: some View {
-        if !descriptor.unit.isEmpty {
-            Text(descriptor.unit)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 26, alignment: .leading)
-        }
-    }
-
     private var unavailable: some View {
-        Text("–").foregroundStyle(.tertiary)
+        Text("–").foregroundStyle(Lathe.faint)
     }
 
     // MARK: Applying
@@ -267,8 +233,13 @@ private struct InlineTextField: View {
 
     var body: some View {
         TextField("", text: $draft)
-            .textFieldStyle(.roundedBorder)
-            .controlSize(.small)
+            .textFieldStyle(.plain)
+            .font(Lathe.monoFont)
+            .padding(.horizontal, 6)
+            .frame(height: 21)
+            .background(Lathe.window, in: RoundedRectangle(cornerRadius: Lathe.pillRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Lathe.pillRadius, style: .continuous)
+                .strokeBorder(focused ? Lathe.linear : Lathe.hairline, lineWidth: focused ? 1.5 : 1))
             .focused($focused)
             .onSubmit { commit() }
             .onChange(of: focused) { _, isFocused in
@@ -316,7 +287,7 @@ private struct TextSettingEditor: View {
             if failed {
                 Text("The value was not accepted.")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Lathe.removed)
             }
             HStack {
                 Spacer()
@@ -326,7 +297,7 @@ private struct TextSettingEditor: View {
                     if onSave(draft) { dismiss() } else { failed = true }
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(LatheProminentButtonStyle())
             }
         }
         .padding(16)

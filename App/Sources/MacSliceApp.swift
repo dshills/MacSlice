@@ -123,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Menus
 
 struct AppCommands: Commands {
+    @AppStorage("ui.showLedger") private var showLedger = true
     @ObservedObject var state: AppState
     @Environment(\.openWindow) private var openWindow
 
@@ -221,6 +222,8 @@ struct AppCommands: Commands {
             Toggle("Show Overhangs", isOn: $state.showOverhangs)
                 .keyboardShortcut("h", modifiers: [.command, .shift])
             Toggle("Advanced Settings", isOn: $state.showAdvancedSettings)
+            Toggle("Show Ledger", isOn: $showLedger)
+                .keyboardShortcut("s", modifiers: [.command, .control])
             Divider()
             Picker("Paint", selection: $state.paintTool) {
                 ForEach(PaintTool.allCases) { tool in
@@ -231,8 +234,6 @@ struct AppCommands: Commands {
             .disabled(state.mode != .prepare || (!state.hasPaintableObjects && state.paintTool == .off))
             Divider()
         }
-        SidebarCommands()
-        InspectorCommands()
 
         CommandMenu("Slice") {
             Button("Slice Now") { state.sliceNow() }

@@ -38,7 +38,7 @@ struct PrinterConnectionPreferences: View {
                 if addressLooksWrong {
                     Label("Enter a host name or IP address, optionally with a port.", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Lathe.angular)
                 } else if let url = config.baseURL {
                     LabeledContent("Connects to") {
                         Text(url.absoluteString)
@@ -60,7 +60,7 @@ struct PrinterConnectionPreferences: View {
                 HStack(spacing: 8) {
                     if let keyError {
                         Label(keyError, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Lathe.removed)
                     } else if !config.isConfigured {
                         Text("Enter the address first.")
                             .foregroundStyle(.secondary)
@@ -135,11 +135,11 @@ struct PrinterConnectionPreferences: View {
             Text("Connecting…").foregroundStyle(.secondary)
         case .connected(let summary, let ready):
             Label(summary, systemImage: ready ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(ready ? Color.green : Color.orange)
+                .foregroundStyle(ready ? Lathe.safe : Lathe.angular)
                 .fixedSize(horizontal: false, vertical: true)
         case .failed(let message):
             Label(message, systemImage: "xmark.octagon.fill")
-                .foregroundStyle(.red)
+                .foregroundStyle(Lathe.removed)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }

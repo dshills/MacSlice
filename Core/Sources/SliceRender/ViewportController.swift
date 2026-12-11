@@ -321,10 +321,8 @@ public final class ViewportController: ObservableObject {
         } else {
             dark = false
         }
-        var accent = SIMD3<Float>(0.04, 0.52, 1.0)
-        if let c = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
-            accent = SIMD3(Float(c.redComponent), Float(c.greenComponent), Float(c.blueComponent))
-        }
+        // Selection reads in the Lathe linear accent: Cyan 400 on slate, Cobalt 600 on paper.
+        let accent = dark ? SIMD3<Float>(0.220, 0.741, 0.973) : SIMD3<Float>(0.145, 0.388, 0.922)
         scene.isDark = dark
         scene.selectionColor = srgbToLinear(accent)
         redraw()

@@ -78,10 +78,10 @@ public enum PaintPalette {
     /// sRGB 0…1. `.none` returns a neutral colour (used for the eraser cursor).
     public static func color(layer: MeshPaint.Layer, mark: MeshPaint.Mark) -> SIMD3<Float> {
         switch (layer, mark) {
-        case (.support, .enforce): return SIMD3(0.16, 0.50, 1.00)
-        case (.support, .block): return SIMD3(0.93, 0.20, 0.18)
-        case (.seam, .enforce): return SIMD3(0.16, 0.80, 0.42)
-        case (.seam, .block): return SIMD3(0.74, 0.30, 0.92)
+        case (.support, .enforce): return SIMD3(0.220, 0.741, 0.973)
+        case (.support, .block): return SIMD3(0.957, 0.247, 0.369)
+        case (.seam, .enforce): return SIMD3(0.133, 0.773, 0.369)
+        case (.seam, .block): return SIMD3(0.655, 0.545, 0.980)
         case (_, .none): return SIMD3(0.92, 0.92, 0.94)
         }
     }
@@ -91,8 +91,8 @@ public enum PaintPalette {
         switch role {
         case .model: return nil
         case .modifier: return SIMD3(0.62, 0.64, 0.68)
-        case .supportBlocker: return SIMD3(0.93, 0.24, 0.20)
-        case .supportEnforcer: return SIMD3(0.18, 0.50, 1.00)
+        case .supportBlocker: return SIMD3(0.957, 0.247, 0.369)
+        case .supportEnforcer: return SIMD3(0.220, 0.741, 0.973)
         }
     }
 }
@@ -163,25 +163,26 @@ public enum CameraPreset: Sendable {
 
 /// Colours shared by the 3D preview and the SwiftUI legend.
 public enum ToolpathPalette {
-    /// sRGB 0…1 colour for a feature in `.feature` colour mode.
+    /// sRGB 0…1 colour for a feature in `.feature` colour mode. The hues sit in the Lathe family:
+    /// printed walls in the cool linear accents, rapids in drafting amber.
     public static func color(for feature: FeatureType) -> SIMD3<Float> {
         switch feature {
-        case .outerWall: return SIMD3(1.00, 0.55, 0.10)
-        case .innerWall: return SIMD3(0.98, 0.80, 0.22)
-        case .sparseInfill: return SIMD3(0.80, 0.16, 0.22)
-        case .solidInfill: return SIMD3(0.62, 0.35, 0.85)
-        case .topSurface: return SIMD3(0.98, 0.50, 0.58)
-        case .bottomSurface: return SIMD3(0.10, 0.62, 0.62)
-        case .bridge: return SIMD3(0.25, 0.50, 0.95)
-        case .support: return SIMD3(0.25, 0.72, 0.32)
-        case .supportInterface: return SIMD3(0.62, 0.88, 0.52)
-        case .skirtBrim: return SIMD3(0.42, 0.60, 0.62)
-        case .ironing: return SIMD3(0.35, 0.85, 0.95)
-        case .travel: return SIMD3(0.55, 0.57, 0.60)
-        case .retract: return SIMD3(0.85, 0.20, 0.75)
-        case .unretract: return SIMD3(0.20, 0.75, 0.85)
-        case .gapFill: return SIMD3(0.95, 0.95, 0.95)
-        case .wipeTower: return SIMD3(0.70, 0.62, 0.30)
+        case .outerWall: return SIMD3(0.220, 0.741, 0.973)  // cyan: the surface the print is judged by
+        case .innerWall: return SIMD3(0.231, 0.510, 0.965)
+        case .sparseInfill: return SIMD3(0.984, 0.573, 0.235)
+        case .solidInfill: return SIMD3(0.655, 0.545, 0.980)
+        case .topSurface: return SIMD3(0.957, 0.447, 0.714)
+        case .bottomSurface: return SIMD3(0.176, 0.831, 0.749)
+        case .bridge: return SIMD3(0.506, 0.549, 0.973)
+        case .support: return SIMD3(0.133, 0.773, 0.369)
+        case .supportInterface: return SIMD3(0.639, 0.902, 0.208)
+        case .skirtBrim: return SIMD3(0.580, 0.639, 0.722)
+        case .ironing: return SIMD3(0.992, 0.878, 0.278)
+        case .travel: return SIMD3(0.961, 0.620, 0.043)  // amber: rapids
+        case .retract: return SIMD3(0.957, 0.247, 0.369)
+        case .unretract: return SIMD3(0.204, 0.827, 0.600)
+        case .gapFill: return SIMD3(0.886, 0.910, 0.941)
+        case .wipeTower: return SIMD3(0.792, 0.541, 0.016)
         }
     }
 

@@ -21,26 +21,42 @@ struct ViewportContainer: View {
                 PreviewOverlays(viewport: state.viewport)
             }
         }
-        .overlay(alignment: .bottomLeading) {
-            ViewControls()
-                .padding(14)
+        .overlay(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 10) {
+                ViewportCaption(text: caption)
+                if state.isPaintActive {
+                    PaintPanel()
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
+            }
+            .padding(.leading, 14)
+            .padding(.top, 12)
+        }
+        .overlay(alignment: .bottom) {
+            // One row of docks along the bottom edge: the camera on the left, the transport bar centred
+            // in what is left, so the two never collide in a narrow viewport.
+            HStack(alignment: .bottom, spacing: 10) {
+                ViewControls()
+                Spacer(minLength: 0)
+                if state.mode == .preview, let result = state.sliceResult {
+                    TransportBar(result: result)
+                        .frame(maxWidth: 520)
+                        .opacity(state.isSliceCurrent ? 1 : 0.82)
+                        .transition(.opacity)
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(14)
         }
         .overlay(alignment: .top) {
             StatusHUD()
-                .padding(.top, 14)
-        }
-        .overlay(alignment: .topLeading) {
-            if state.isPaintActive {
-                PaintPanel()
-                    .padding(14)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-            }
+                .padding(.top, 34)
         }
         .overlay {
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
-                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Lathe.linear, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                    .background(Lathe.linear.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .padding(10)
                     .allowsHitTesting(false)
             }
@@ -51,6 +67,19 @@ struct ViewportContainer: View {
         .animation(.easeInOut(duration: 0.18), value: state.mode)
         .animation(.easeInOut(duration: 0.18), value: state.paintTool)
         .animation(.easeInOut(duration: 0.18), value: state.project.objects.isEmpty)
+    }
+
+    /// What the viewport is showing, in the corner where MacCad names its lens.
+    private var caption: String {
+        let printer = state.project.settings.printer
+        if state.mode == .preview, let result = state.sliceResult, !result.layers.isEmpty {
+            let top = result.layers.count - 1
+            let index = min(max(0, state.layerHigh), top)
+            let z = Fmt.number(Double(result.layers[index].z), decimals: 2)
+            return "Toolpath · Layer \(index + 1) / \(top + 1) · Z \(z) mm"
+        }
+        let bed = "\(Fmt.number(printer.bedWidth, decimals: 0)) × \(Fmt.number(printer.bedDepth, decimals: 0)) × \(Fmt.number(printer.maxHeight, decimals: 0)) mm"
+        return "\(state.mode == .preview ? "Toolpath" : "Plate") · \(printer.name) · \(bed)"
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -96,18 +125,19 @@ private struct EmptyStateView: View {
     @EnvironmentObject private var state: AppState
 
     var body: some View {
-        GlassPanel(cornerRadius: 20, padding: 28) {
+        GlassPanel(cornerRadius: 14, padding: 26) {
             VStack(spacing: 14) {
                 Image(systemName: "square.and.arrow.down.on.square")
-                    .font(.system(size: 46, weight: .light))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 40, weight: .light))
+                    .foregroundStyle(Lathe.linear)
                     .symbolRenderingMode(.hierarchical)
                 VStack(spacing: 4) {
                     Text("Drop STL, OBJ or 3MF files here")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Lathe.ink)
                     Text("or start with one of the built-in shapes")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(Lathe.rowFont)
+                        .foregroundStyle(Lathe.secondary)
                 }
                 HStack(spacing: 10) {
                     Button {
@@ -115,7 +145,7 @@ private struct EmptyStateView: View {
                     } label: {
                         Label("Import…", systemImage: "plus")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(LatheProminentButtonStyle())
                     .controlSize(.large)
 
                     Menu {
@@ -133,7 +163,7 @@ private struct EmptyStateView: View {
                     .fixedSize()
                 }
             }
-            .frame(minWidth: 340)
+            .frame(minWidth: 320)
         }
         .transition(.opacity.combined(with: .scale(scale: 0.97)))
     }
@@ -145,7 +175,7 @@ private struct ViewControls: View {
     @EnvironmentObject private var state: AppState
 
     var body: some View {
-        GlassPanel(cornerRadius: 10, padding: 5) {
+        GlassPanel(cornerRadius: Lathe.dockRadius, padding: 5) {
             HStack(spacing: 2) {
                 OverlayIconButton(symbol: "cube", label: "Isometric view (⌘0)") {
                     state.viewport.setCamera(.isometric)
@@ -159,7 +189,7 @@ private struct ViewControls: View {
                 OverlayIconButton(symbol: "square.righthalf.filled", label: "Right view (⌘9)") {
                     state.viewport.setCamera(.right)
                 }
-                Divider().frame(height: 16).padding(.horizontal, 3)
+                Rectangle().fill(Lathe.hairline).frame(width: 1, height: 16).padding(.horizontal, 3)
                 OverlayIconButton(symbol: "arrow.up.left.and.arrow.down.right", label: "Frame the build plate") {
                     state.viewport.frameAll(objectsOnly: false)
                 }
@@ -167,7 +197,7 @@ private struct ViewControls: View {
                     state.viewport.frameAll(objectsOnly: true)
                 }
                 if state.mode == .prepare {
-                    Divider().frame(height: 16).padding(.horizontal, 3)
+                    Rectangle().fill(Lathe.hairline).frame(width: 1, height: 16).padding(.horizontal, 3)
                     OverlayIconButton(symbol: "exclamationmark.triangle",
                                       label: state.showOverhangs ? "Hide overhang highlighting" : "Highlight overhangs that need support",
                                       isOn: state.showOverhangs) {
@@ -187,41 +217,26 @@ private struct StatusHUD: View {
     var body: some View {
         VStack(spacing: 8) {
             if state.isSlicing {
-                GlassPanel(cornerRadius: 12, padding: 10) {
-                    HStack(spacing: 10) {
-                        ProgressView(value: state.sliceProgress)
-                            .progressViewStyle(.linear)
-                            .frame(width: 150)
-                        Text(state.sliceStage.isEmpty ? "Slicing…" : state.sliceStage)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .frame(minWidth: 110, alignment: .leading)
-                        Button {
-                            state.cancelSlice()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Cancel slicing")
-                        .accessibilityLabel("Cancel slicing")
-                    }
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
+                // Progress is on the health card and in the toolbar; the viewport stays clear.
+                EmptyView()
             } else if let message = state.busyMessage {
-                GlassPanel(cornerRadius: 12, padding: 10) {
+                GlassPanel(padding: 9) {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(message).font(.callout)
+                        Text(message)
+                            .font(Lathe.rowFont)
+                            .foregroundStyle(Lathe.ink)
                     }
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
             } else if let error = state.sliceError {
-                GlassPanel(cornerRadius: 12, padding: 10) {
+                GlassPanel(padding: 9) {
                     HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
-                        Text(error).font(.callout).lineLimit(3)
+                        Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(Lathe.removed)
+                        Text(error)
+                            .font(Lathe.rowFont)
+                            .foregroundStyle(Lathe.ink)
+                            .lineLimit(3)
                         Button {
                             state.sliceError = nil
                         } label: {
@@ -234,15 +249,16 @@ private struct StatusHUD: View {
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
             } else if state.mode == .preview && state.hasPrintableObjects && !state.isSliceCurrent {
-                GlassPanel(cornerRadius: 12, padding: 8) {
+                GlassPanel(padding: 7) {
                     HStack(spacing: 8) {
-                        Image(systemName: "clock.arrow.circlepath").foregroundStyle(.orange)
+                        Image(systemName: "clock.arrow.circlepath").foregroundStyle(Lathe.angular)
                         Text(state.sliceResult == nil ? "Not sliced yet" : "Preview is out of date")
-                            .font(.callout)
+                            .font(Lathe.rowFont)
+                            .foregroundStyle(Lathe.ink)
                         Button("Slice") { state.sliceNow() }
-                            .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(LatheProminentButtonStyle())
                     }
+                    .padding(.leading, 4)
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -285,19 +301,16 @@ private struct PaintPanel: View {
 
     var body: some View {
         let tool = state.paintTool
-        GlassPanel(cornerRadius: 12, padding: 12) {
+        GlassPanel(padding: 12) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
-                    Image(systemName: "paintbrush.pointed.fill")
-                        .foregroundStyle(Color.accentColor)
-                    Text(tool.menuTitle)
-                        .font(.headline)
+                    LedgerHeader(title: tool.menuTitle, symbol: "paintbrush.pointed.fill")
                     Spacer(minLength: 8)
                     Button {
                         state.paintTool = .off
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Lathe.secondary)
                     }
                     .buttonStyle(.plain)
                     .help("Stop painting")
@@ -326,11 +339,10 @@ private struct PaintPanel: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("Brush size")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(Lathe.rowFont)
+                            .foregroundStyle(Lathe.secondary)
                         Spacer()
-                        Text("\(Fmt.number(state.paintBrushRadius * 2, decimals: 1)) mm")
-                            .font(.callout.monospacedDigit())
+                        ValuePill(text: "\(Fmt.number(state.paintBrushRadius * 2, decimals: 1)) mm")
                     }
                     Slider(value: $state.paintBrushRadius, in: AppState.paintBrushRadiusRange)
                         .controlSize(.small)
@@ -339,15 +351,15 @@ private struct PaintPanel: View {
 
                 HStack {
                     Button("Clear All") { state.clearPaint() }
-                        .controlSize(.small)
+                        .buttonStyle(LatheQuietButtonStyle())
                         .disabled(!state.hasPaintOnActiveLayer)
                         .help(tool == .seam ? "Remove all seam paint from every object" : "Remove all support paint from every object")
                     Spacer()
                 }
 
                 Text("Drag on a model to paint. To orbit, right-drag, scroll with two fingers, or drag empty space.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Lathe.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(width: 228)
@@ -379,16 +391,17 @@ private struct MarkButton: View {
                         .frame(width: 9, height: 9)
                 }
                 Text(title)
-                    .font(.callout)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isOn ? Lathe.linear : Lathe.ink)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 5)
-            .background(isOn ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(isOn ? Lathe.linear.opacity(0.16) : Lathe.ink.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: Lathe.pillRadius, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(isOn ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                RoundedRectangle(cornerRadius: Lathe.pillRadius, style: .continuous)
+                    .strokeBorder(isOn ? Lathe.linear : Color.clear, lineWidth: 1)
             }
             .contentShape(Rectangle())
         }
