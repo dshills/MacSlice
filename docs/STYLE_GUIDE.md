@@ -83,7 +83,7 @@ System font throughout; monospaced for anything that is a number, a code or a re
 | `captionMono` | 11 pt mono | Health card, transport clock, small read-outs |
 | Viewport caption | 10.5 pt medium mono, capitals, +0.6 pt tracking | The caption in the viewport's top-left corner |
 
-The only large type in the app is the print time in the *Print* tab. Write labels in sentence case; capitals come from the header and caption components, never from the source string.
+The only large type in the app is the print time in the *Print* tab. Warnings come directly under it, before the figures, so they are never below the fold. Write labels in sentence case; capitals come from the header and caption components, never from the source string.
 
 ## Components
 
@@ -104,13 +104,17 @@ The one way to show a number.
 - 21 pt tall, radius 6, 6 pt horizontal padding, `pillFont` in the tint colour on the tint at 10 %.
 - The unit sits inside the pill after the number (`0.2 mm`, `15%`, `215 °C`).
 - **Scrub:** drag sideways; every 6 pt of travel is one step. ⌥ is a tenth of a step, ⇧ is five steps. Scrubbing stays inside `bounds`, gives haptic feedback, and the whole drag is one undo step.
-- **Type:** click to open an inline editor (same size, `window` fill, 1.5 pt tint stroke). It accepts a value or a sum — `+ − × ÷`, brackets, a decimal comma, a trailing unit. Return or losing focus commits, Esc cancels, ↑/↓ nudge by one step.
+- **Type:** click to open an inline editor (same size, `window` fill, 1.5 pt tint stroke). It accepts a value or a sum — `+ − × ÷`, brackets, a decimal comma, a trailing unit. Return, losing focus or a click anywhere else commits, Esc cancels, ↑/↓ nudge by one step.
 - In a row the pill hugs its text and sits flush right. In a grid (transform X/Y/Z) pass `width: nil` so pills share the row equally.
 - `ValuePill` is the same shape for read-only values.
 
 ### Setting row (`SettingRow.swift`)
 
 Label left in `rowFont`, info button, control flush right. Minimum height 22 pt, hairline between rows. An edited value gets a small dot after the label and a revert arrow *before* the control, so the control never moves. Booleans are small switches, choices are small pop-up buttons, numbers are pills.
+
+### Ledger menu — `LedgerMenu` (`SettingsLedger.swift`)
+
+A full-width pop-up for a choice that owns its own row (printer, filament, process): the current choice in `rowFont` on `window` with a hairline stroke, radius 6, 22 pt tall, a small up-down chevron at the trailing edge. Menus stacked in a column are always the same width, whatever their text. The options are an ordinary `Picker` inside it, so the current one is ticked. Small right-aligned choices inside a setting row stay system pop-up buttons.
 
 ### `LedgerValueRow`
 
@@ -135,7 +139,8 @@ A two-line mono card on `window` with a hairline stroke, radius 6, pinned to the
 | *Stage* · *n* % (with a progress bar) | `angular` | Cancel |
 | Slice failed | `removed` | Slice again |
 | Empty plate | `secondary` | — |
-| *n* objects outside the build volume | `removed` | — |
+| *n* objects outside the build volume | `removed` | — (figures stay on show) |
+| *n* objects on an unprintable area | `removed` | — (figures stay on show) |
 | Not sliced | `angular` | Slice |
 | Out of date · slice again | `angular` | Slice |
 | Sliced · *n* layers · no warnings | `safe` | Open Preview (from Prepare) |
@@ -205,6 +210,7 @@ The outer wall is cyan because it is the surface the print is judged by; travel 
 - A list line is one element: pressing it selects; hide/show and rename are named actions.
 - Collapsible headers announce "collapsed" or "expanded"; plain headers have the header trait.
 - Decorative pieces (hairlines, line numbers, the viewport caption) are hidden from assistive tools.
+- Colour swatches carry a faint ink edge so the palest ones stay visible on the light ledger.
 - Never signal state by colour alone: the health card always has words, an edited setting has a dot and a revert button, an out-of-bounds object has an icon.
 - Use `.allowsHitTesting(false)` rather than `.disabled` on a read-out that has no action, so its text is not dimmed.
 
@@ -228,8 +234,8 @@ The outer wall is cyan because it is the surface the print is judged by; travel 
 | `App/Sources/Views/Lathe.swift` | Tokens, fonts, headers, line numbers, value rows, button styles, viewport caption |
 | `App/Sources/Views/Components.swift` | `NumberField` pill, `GlassPanel`, `OverlayIconButton`, layer range slider |
 | `App/Sources/Views/LedgerView.swift` | Ledger structure, tabs, health card |
-| `App/Sources/Views/SidebarView.swift` | Plate Ledger, transform values |
-| `App/Sources/Views/InspectorView.swift`, `SettingRow.swift` | Profile pickers, settings sections and rows |
+| `App/Sources/Views/PlateLedger.swift` | Plate Ledger, transform values |
+| `App/Sources/Views/SettingsLedger.swift`, `SettingRow.swift` | Profile pickers, settings sections and rows |
 | `App/Sources/Views/PreviewOverlays.swift` | Toolpath Ledger, print summary, layer slider, transport bar |
 | `App/Sources/Views/ViewportContainer.swift` | Viewport caption, docks, banners, tool panels |
 | `App/Sources/Utilities.swift` | `MathExpression`, the sums a pill accepts |

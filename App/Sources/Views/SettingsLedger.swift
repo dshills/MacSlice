@@ -205,14 +205,16 @@ struct ProfileSection: View {
         Group {
             presetRow(symbol: "printer.fill", title: "Printer",
                       modified: settings.printer != base.printer, category: .printer) {
-                Picker("Printer", selection: printerBinding) {
-                    if ProfileLibrary.printer(id: settings.printer.id) == nil {
-                        Text(settings.printer.name).tag(settings.printer.id)
-                    }
-                    ForEach(vendors, id: \.self) { vendor in
-                        Section(vendor) {
-                            ForEach(ProfileLibrary.printers.filter { $0.vendor == vendor }) { printer in
-                                Text(printer.name).tag(printer.id)
+                LedgerMenu(title: "Printer", value: settings.printer.name) {
+                    Picker("Printer", selection: printerBinding) {
+                        if ProfileLibrary.printer(id: settings.printer.id) == nil {
+                            Text(settings.printer.name).tag(settings.printer.id)
+                        }
+                        ForEach(vendors, id: \.self) { vendor in
+                            Section(vendor) {
+                                ForEach(ProfileLibrary.printers.filter { $0.vendor == vendor }) { printer in
+                                    Text(printer.name).tag(printer.id)
+                                }
                             }
                         }
                     }
@@ -240,12 +242,14 @@ struct ProfileSection: View {
             }
             presetRow(symbol: "slider.horizontal.3", title: "Process",
                       modified: settings.process != base.process, category: .process) {
-                Picker("Process", selection: processBinding) {
-                    if ProfileLibrary.process(id: settings.process.id) == nil {
-                        Text(settings.process.name).tag(settings.process.id)
-                    }
-                    ForEach(ProfileLibrary.processes) { process in
-                        Text(process.name).tag(process.id)
+                LedgerMenu(title: "Process", value: settings.process.name) {
+                    Picker("Process", selection: processBinding) {
+                        if ProfileLibrary.process(id: settings.process.id) == nil {
+                            Text(settings.process.name).tag(settings.process.id)
+                        }
+                        ForEach(ProfileLibrary.processes) { process in
+                            Text(process.name).tag(process.id)
+                        }
                     }
                 }
             }
@@ -285,21 +289,21 @@ struct ProfileSection: View {
             .help("Filament colour")
             .accessibilityLabel(numbered ? "Colour of filament \(slot + 1)" : "Filament colour")
 
-            Picker("Filament", selection: Binding(get: { filament.id }, set: { state.selectFilament(id: $0, slot: slot) })) {
-                if ProfileLibrary.filament(id: filament.id) == nil {
-                    Text(filament.name).tag(filament.id)
-                }
-                ForEach(ProfileLibrary.filaments) { preset in
-                    Label {
-                        Text(preset.name)
-                    } icon: {
-                        Image(nsImage: swatchImage(hex: preset.colorHex))
+            LedgerMenu(title: numbered ? "Filament \(slot + 1)" : "Filament", value: filament.name) {
+                Picker("Filament", selection: Binding(get: { filament.id }, set: { state.selectFilament(id: $0, slot: slot) })) {
+                    if ProfileLibrary.filament(id: filament.id) == nil {
+                        Text(filament.name).tag(filament.id)
                     }
-                    .tag(preset.id)
+                    ForEach(ProfileLibrary.filaments) { preset in
+                        Label {
+                            Text(preset.name)
+                        } icon: {
+                            Image(nsImage: swatchImage(hex: preset.colorHex))
+                        }
+                        .tag(preset.id)
+                    }
                 }
             }
-            .labelsHidden()
-            .frame(maxWidth: .infinity, alignment: .leading)
 
             if modified {
                 Button {
@@ -340,8 +344,6 @@ struct ProfileSection: View {
                 .frame(width: 18)
                 .accessibilityHidden(true)
             picker()
-                .labelsHidden()
-                .frame(maxWidth: .infinity, alignment: .leading)
             if modified {
                 Button {
                     state.resetProfile(category)
@@ -355,6 +357,52 @@ struct ProfileSection: View {
             }
         }
         .help(title)
+    }
+}
+
+/// Full-width pop-up for the ledger: the current choice in a quiet field, the options in a menu.
+/// Every menu in a column is the same width, whatever its text.
+struct LedgerMenu<Options: View>: View {
+    let title: String
+    let value: String
+    @ViewBuilder var options: () -> Options
+    @State private var isHovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Lathe.pillRadius, style: .continuous)
+        Menu {
+            options()
+                .pickerStyle(.inline)
+                .labelsHidden()
+        } label: {
+            HStack(spacing: 6) {
+                Text(value)
+                    .font(Lathe.rowFont)
+                    .foregroundStyle(Lathe.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Lathe.secondary)
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity)
+            .frame(height: 22)
+            .background(isHovering ? Lathe.ink.opacity(0.06) : Lathe.window, in: shape)
+            .overlay(shape.strokeBorder(Lathe.hairline))
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+            .accessibilityValue(value)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .frame(maxWidth: .infinity)
+        .onHover { isHovering = $0 }
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
     }
 }
 

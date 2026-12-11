@@ -153,6 +153,8 @@ private struct FeatureRow: View {
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
                     .fill(isOn ? color : Color.clear)
                     .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(color, lineWidth: 1.5))
+                    // A faint ink edge keeps the palest colours (gap fill) visible on the light ledger.
+                    .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(Lathe.ink.opacity(0.2), lineWidth: 0.75))
                     .frame(width: 11, height: 11)
                 Text(title)
                     .font(Lathe.rowFont)
@@ -325,24 +327,7 @@ struct PrintSummary: View {
             .padding(.top, 6)
             .padding(.bottom, 10)
 
-            Hairline().padding(.leading, 12)
-
-            VStack(alignment: .leading, spacing: 7) {
-                LedgerValueRow(title: "Filament",
-                               value: "\(Fmt.filamentLength(mm: stats.filamentLength)) · \(Fmt.weight(grams: stats.filamentWeight))",
-                               tint: Lathe.linear)
-                FilamentUsageView(stats: stats)
-                LedgerValueRow(title: "Cost", value: Fmt.cost(stats.cost), tint: Lathe.angular)
-                LedgerValueRow(title: "Layers", value: "\(stats.layerCount)", tint: Lathe.angular)
-                LedgerValueRow(title: "Height", value: "\(Fmt.number(stats.maxZ, decimals: 2)) mm", tint: Lathe.linear)
-                if stats.startGCodeTime + stats.endGCodeTime > 0.5 {
-                    LedgerValueRow(title: "Start and end sequence",
-                                   value: Fmt.duration(stats.startGCodeTime + stats.endGCodeTime))
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-
+            // Warnings come first: they are the part of the summary that needs reading.
             if !result.warnings.isEmpty {
                 Hairline().padding(.leading, 12)
                 VStack(alignment: .leading, spacing: 8) {
@@ -364,6 +349,24 @@ struct PrintSummary: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
             }
+
+            Hairline().padding(.leading, 12)
+
+            VStack(alignment: .leading, spacing: 7) {
+                LedgerValueRow(title: "Filament",
+                               value: "\(Fmt.filamentLength(mm: stats.filamentLength)) · \(Fmt.weight(grams: stats.filamentWeight))",
+                               tint: Lathe.linear)
+                FilamentUsageView(stats: stats)
+                LedgerValueRow(title: "Cost", value: Fmt.cost(stats.cost), tint: Lathe.angular)
+                LedgerValueRow(title: "Layers", value: "\(stats.layerCount)", tint: Lathe.angular)
+                LedgerValueRow(title: "Height", value: "\(Fmt.number(stats.maxZ, decimals: 2)) mm", tint: Lathe.linear)
+                if stats.startGCodeTime + stats.endGCodeTime > 0.5 {
+                    LedgerValueRow(title: "Start and end sequence",
+                                   value: Fmt.duration(stats.startGCodeTime + stats.endGCodeTime))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
 
             Hairline().padding(.leading, 12)
 

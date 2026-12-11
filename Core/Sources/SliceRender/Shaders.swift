@@ -118,7 +118,7 @@ fragment float4 bed_fragment(BedOut in [[stage_in]], constant Frame& F [[buffer(
     float l10 = max(l10v.x, l10v.y) * saturate(1.0 - fwm / 2.2);
     float l50 = max(l50v.x, l50v.y) * saturate(1.0 - fwm / 11.0);
     float inside = 1.0 - smoothstep(-1.5 * aa, 0.0, d + 0.5);
-    float grid = max(l10 * 0.38, l50 * 0.85) * inside;
+    float grid = max(l10 * 0.36, l50 * 0.62) * inside;
     float border = 1.0 - smoothstep(aa * 0.8, aa * 2.2, abs(d + aa * 1.5));
 
     float3 base = F.bedColor.rgb;

@@ -23,6 +23,7 @@ struct NumberField: View {
     @State private var isEditing = false
     @State private var scrub: Scrub?
     @State private var isHovering = false
+    @State private var editorFrame = CGRect.zero
     @FocusState private var focused: Bool
 
     /// Points of pointer travel per step.
@@ -170,6 +171,16 @@ struct NumberField: View {
                 text = Fmt.number(value, decimals: shownDecimals(for: value))
                 focused = true
             }
+            .background(GeometryReader { geo in
+                Color.clear
+                    .onAppear { editorFrame = geo.frame(in: .global) }
+                    .onChange(of: geo.frame(in: .global)) { _, frame in editorFrame = frame }
+            })
+            // Clicking anywhere else commits, whether or not the click lands on something focusable.
+            .onReceive(NotificationCenter.default.publisher(for: .clickAway)) { note in
+                guard let point = note.userInfo?["point"] as? CGPoint, !editorFrame.contains(point) else { return }
+                finishEditing(commit: true)
+            }
             .help("Enter a value or a sum such as (8 + 4) / 2.")
             .accessibilityLabel(label.isEmpty ? "Value" : label)
     }
@@ -180,6 +191,7 @@ struct NumberField: View {
     }
 
     private func finishEditing(commit: Bool) {
+        guard isEditing else { return }
         if commit, let v = MathExpression.evaluate(text), abs(v - value) >= 1e-9 {
             _ = onCommit(v)
         }

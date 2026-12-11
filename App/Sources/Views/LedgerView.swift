@@ -213,17 +213,34 @@ struct HealthCard: View {
             return Status(text: "Empty plate", color: Lathe.secondary,
                           help: "Import a model or add a shape to get started.", action: nil)
         }
+        // An object the printer cannot reach is sliced anyway, so it outranks "Sliced": the print
+        // would fail. The figures stay on show when there is a result.
         let outside = state.project.objects.filter { $0.isVisible && !state.isInsideBuildVolume($0) }.count
-        if outside > 0 {
-            return Status(text: outside == 1 ? "1 object outside the build volume" : "\(outside) objects outside the build volume",
-                          color: Lathe.removed, help: "Move every object inside the build volume before slicing.", action: nil)
+        let blocked = state.project.objects.filter {
+            $0.isVisible && state.isInsideBuildVolume($0) && state.unprintableArea(under: $0) != nil
+        }.count
+        let result = state.sliceResult
+        let headline = result.map { result -> String in
+            let stats = result.stats
+            return "\(Fmt.duration(stats.totalTime)) · \(Fmt.filamentLength(mm: stats.filamentLength)) · \(Fmt.weight(grams: stats.filamentWeight))"
         }
-        guard let result = state.sliceResult else {
+        if outside > 0 {
+            return Status(headline: headline,
+                          text: outside == 1 ? "1 object outside the build volume" : "\(outside) objects outside the build volume",
+                          color: Lathe.removed, help: "The printer cannot reach it. Move every object inside the build volume.",
+                          action: nil)
+        }
+        if blocked > 0 {
+            return Status(headline: headline,
+                          text: blocked == 1 ? "1 object on an unprintable area" : "\(blocked) objects on an unprintable area",
+                          color: Lathe.removed, help: "Part of the bed cannot be printed on. Move the object off the marked area.",
+                          action: nil)
+        }
+        guard let result else {
             return Status(text: "Not sliced", color: Lathe.angular, help: "Click to slice the plate (⌘R).",
                           action: { state.sliceNow() })
         }
         let stats = result.stats
-        let headline = "\(Fmt.duration(stats.totalTime)) · \(Fmt.filamentLength(mm: stats.filamentLength)) · \(Fmt.weight(grams: stats.filamentWeight))"
         guard state.isSliceCurrent else {
             return Status(headline: headline, text: "Out of date · slice again", color: Lathe.angular,
                           help: "The plate changed since it was sliced. Click to slice again (⌘R).",

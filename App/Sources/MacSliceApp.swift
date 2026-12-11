@@ -36,17 +36,54 @@ struct MacSliceApp: App {
     }
 }
 
+extension Notification.Name {
+    /// A mouse button went down in a window; `userInfo["point"]` is where, in SwiftUI's global space.
+    static let clickAway = Notification.Name("MacSlice.clickAway")
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var keyMonitor: Any?
+    private var clickMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
         MCPController.shared.startIfEnabled()
         installKeyMonitor()
+        installClickAwayMonitor()
         // Give the window a beat to appear so the undo manager and viewport are attached.
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 300_000_000)
             AppState.shared.handleLaunchArguments()
+        }
+    }
+
+    /// A click anywhere outside the text field being edited ends the edit, so a value pill or a
+    /// rename field commits when the user clicks away instead of staying open.
+    private func installClickAwayMonitor() {
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+            guard let window = event.window, let content = window.contentView else { return event }
+            // Value pills close themselves: they are told where the click landed, in the
+            // top-left-origin coordinates SwiftUI calls `.global`.
+            var point = content.convert(event.locationInWindow, from: nil)
+            if !content.isFlipped { point.y = content.bounds.height - point.y }
+            NotificationCenter.default.post(name: .clickAway, object: window, userInfo: ["point": point])
+
+            // Any other text field gives up the keyboard, which commits it.
+            guard let responder = window.firstResponder as? NSView else { return event }
+            var field: NSView?
+            if responder is NSTextField {
+                field = responder
+            } else if let editor = responder as? NSTextView, editor.isFieldEditor {
+                var view: NSView? = editor
+                while let current = view, !(current is NSTextField) { view = current.superview }
+                field = view ?? editor
+            }
+            guard let field else { return event }
+            let hit = content.superview?.hitTest(event.locationInWindow)
+            if hit == nil || !hit!.isDescendant(of: field) {
+                window.makeFirstResponder(nil)
+            }
+            return event
         }
     }
 
