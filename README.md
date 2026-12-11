@@ -8,7 +8,7 @@ A native macOS slicer for FDM 3D printers. Swift, SwiftUI and Metal, with its ow
 
 | Prepare | Layer view |
 | --- | --- |
-| ![Four models on the Prusa MK3S bed in Prepare, with the plate ledger, transform values and object options on the left](docs/screenshots/prepare.jpg) | ![Preview cut at layer 41, showing walls, infill and supports](docs/screenshots/layers.jpg) |
+| ![Four models on the Prusa MK3S bed in Prepare, with the plate ledger, transform values and object options on the left](docs/screenshots/prepare.jpg) | ![Preview cut at layer 40, showing walls, infill and supports](docs/screenshots/layers.jpg) |
 | Arrange models, pick printer, filament and process presets, and edit every value in the ledger on the left. | Scrub through layers to see walls, infill and supports as they will print. |
 
 **Paint-on supports.** Brush on where supports must go (blue) or must not go (red). The same tool paints seam positions.
