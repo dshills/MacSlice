@@ -43,7 +43,7 @@ cd Core && swift test
 
 There is one window and no wizard. Drop an STL, OBJ or 3MF onto the viewport (or add a built-in shape from the toolbar), and it is sliced in the background. Change any setting and the preview updates.
 
-The window follows the Lathe design language it shares with its companion app MacCad: a ledger on the left at about a third of the width, and a full-bleed viewport on the right.
+The window follows the Lathe design language it shares with its companion app MacCad: a ledger on the left at about a third of the width, and a full-bleed viewport on the right. The rules are written down in the [style guide](docs/STYLE_GUIDE.md).
 
 - **Ledger (left):** the numbered list of objects on the plate, then the printer, filament and process presets, then one of four tabs — *Object* (move / rotate / scale / mirror, type, per-object overrides), *Process*, *Filament* and *Printer* (every setting, grouped and searchable). In Preview the list becomes the toolpath legend and the first tab becomes the print summary. The card at the bottom always shows the state of the slice: time, filament, and whether anything needs attention.
 - **Values:** numbers are pills, cyan for lengths and amber for angles, counts, speeds and temperatures. Drag a pill sideways to change it (⌥ for fine steps, ⇧ for coarse ones), or click it and type a value or a sum such as `20/3`. Edited values get a dot and a one-click revert. *Advanced* reveals the expert options.
