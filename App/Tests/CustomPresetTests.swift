@@ -173,10 +173,92 @@ final class CustomPresetTests: AppTestCase {
         XCTAssertFalse(state.isFilamentCustom(slot: 0))
     }
 
+    // MARK: Processes
+
+    func testSavingTheProcessKeepsItsEditsAndSwitchesToTheNewPreset() throws {
+        let state = makeState()
+        try state.setSetting("process.layerHeight", to: .number(0.16))
+        try state.setSetting("process.wallCount", to: .number(4))
+        XCTAssertFalse(state.isProcessCustom)
+
+        XCTAssertTrue(state.saveProcessAsPreset(named: "Strong 0.16"))
+        let process = state.project.settings.process
+        XCTAssertEqual(process.id, "custom-strong-0-16")
+        XCTAssertEqual(process.name, "Strong 0.16")
+        XCTAssertEqual(process.layerHeight, 0.16)
+        XCTAssertEqual(process.wallCount, 4)
+        XCTAssertEqual(state.userPresets.processes, [process])
+        XCTAssertTrue(state.isProcessCustom)
+        XCTAssertFalse(state.isModified("process.layerHeight"))
+        XCTAssertFalse(state.processDiffersFromItsPreset)
+        XCTAssertTrue(state.windowSubtitle.contains("Strong 0.16"), state.windowSubtitle)
+        XCTAssertTrue(state.userPresets.printers.isEmpty && state.userPresets.filaments.isEmpty)
+    }
+
+    func testACustomProcessSurvivesARelaunchAndResetsToItself() throws {
+        let state = makeState()
+        try state.setSetting("process.layerHeight", to: .number(0.16))
+        state.saveProcessAsPreset(named: "Mine")
+        try state.setSetting("process.wallCount", to: .number(6))
+
+        ProfileLibrary.userPresets = UserPresets()
+        let relaunched = AppState(defaults: defaults)
+        XCTAssertEqual(relaunched.userPresets, state.userPresets)
+        XCTAssertEqual(relaunched.project.settings.process, state.project.settings.process)
+        XCTAssertTrue(relaunched.isModified("process.wallCount"))
+        XCTAssertFalse(relaunched.isModified("process.layerHeight"))
+
+        relaunched.resetProfile(.process)
+        XCTAssertEqual(relaunched.project.settings.process, relaunched.userPresets.processes.first)
+
+        relaunched.selectProcess(id: "std-020")
+        XCTAssertFalse(relaunched.isProcessCustom)
+        relaunched.selectProcess(id: state.project.settings.process.id)
+        XCTAssertEqual(relaunched.project.settings.process.layerHeight, 0.16)
+    }
+
+    func testProcessNamesUpdateRenameAndDelete() throws {
+        let state = makeState()
+        XCTAssertEqual(state.presetNameProblem("", kind: .process), "Give the process a name.")
+        XCTAssertEqual(state.presetNameProblem(state.project.settings.process.name, kind: .process),
+                       "Another process already has this name.")
+        XCTAssertFalse(state.saveProcessAsPreset(named: state.project.settings.process.name))
+        XCTAssertTrue(state.saveProcessAsPreset(named: state.suggestedPresetName(kind: .process)))
+        let id = state.project.settings.process.id
+
+        try state.setSetting("process.infillDensity", to: .number(42))
+        XCTAssertTrue(state.processDiffersFromItsPreset)
+        state.updateProcessPreset()
+        XCTAssertFalse(state.processDiffersFromItsPreset)
+        XCTAssertEqual(UserPresetStore(defaults: defaults).load().processes.first?.infillDensity, 42)
+
+        XCTAssertTrue(state.renamePreset(.process, id: id, to: "Draft"))
+        XCTAssertEqual(state.project.settings.process.name, "Draft")
+        XCTAssertEqual(state.project.settings.process.id, id)
+        XCTAssertNil(state.presetNameProblem("Draft", kind: .process, renaming: id))
+
+        let process = state.project.settings.process
+        state.deletePreset(.process, id: id)
+        XCTAssertTrue(state.userPresets.isEmpty)
+        XCTAssertEqual(state.project.settings.process, process, "the plate keeps the values")
+        XCTAssertFalse(state.isProcessCustom)
+        XCTAssertEqual(AppState(defaults: defaults).project.settings.process, process)
+    }
+
+    func testABuiltInProcessCannotBeOverwritten() throws {
+        let state = makeState()
+        let before = ProfileLibrary.process(id: state.project.settings.process.id)
+        try state.setSetting("process.wallCount", to: .number(6))
+        state.updateProcessPreset()
+        XCTAssertTrue(state.userPresets.isEmpty)
+        XCTAssertEqual(ProfileLibrary.process(id: state.project.settings.process.id), before)
+    }
+
     func testACustomPresetSlicesLikeAnyOther() async throws {
         let state = makeState()
         state.savePrinterAsPreset(named: "Mine")
         state.saveFilamentAsPreset(named: "Mine", slot: 0)
+        state.saveProcessAsPreset(named: "Mine")
         try addShape("cube", to: state)
         let result = try await state.sliceAndWait()
         XCTAssertGreaterThan(result.stats.layerCount, 10)
@@ -189,9 +271,11 @@ final class CustomPresetTests: AppTestCase {
         let state = makeState()
         state.savePrinterAsPreset(named: "A custom printer with a name far too long for the ledger to show in full")
         state.saveFilamentAsPreset(named: "House PLA", slot: 0)
+        state.saveProcessAsPreset(named: "Strong 0.16")
         let view = host(ProfileSection(), state: state, width: 300, height: 200)
         XCTAssertEqual(try view.element("AXMenuButton", named: "Printer").value, state.project.settings.printer.name)
         XCTAssertEqual(try view.element("AXMenuButton", named: "Filament").value, "House PLA")
+        XCTAssertEqual(try view.element("AXMenuButton", named: "Process").value, "Strong 0.16")
         for element in view.accessibilityElements() where element.frame.width > 0 && element.parentRole != "" {
             XCTAssertLessThanOrEqual(element.frame.maxX, 300.5, "\(element.role) “\(element.name)” runs past the ledger")
         }
@@ -213,6 +297,12 @@ final class CustomPresetTests: AppTestCase {
         XCTAssertNoThrow(try bad.element("AXButton", named: "Cancel"))
         XCTAssertNoThrow(try bad.element("AXButton", named: "Save"))
         XCTAssertTrue(bad.accessibleText().contains("New Printer Preset"))
+
+        let process = PresetNaming(kind: .process, purpose: .saveNew(slot: 0), initialName: "")
+        let empty = host(PresetNameSheet(naming: process, problem: { state.presetNameProblem($0, kind: .process) }, onCommit: { _ in }),
+                         state: state, width: 380, height: 220)
+        XCTAssertTrue(empty.accessibleText().contains("New Process Preset"))
+        XCTAssertTrue(empty.accessibleText().contains("Give the process a name."), "\(empty.accessibleText())")
 
         let good = sheet(state.suggestedPresetName(kind: .printer))
         XCTAssertFalse(good.accessibleText().contains { $0.contains("already has this name") })

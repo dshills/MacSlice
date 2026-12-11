@@ -40,6 +40,9 @@ final class AdvancedToolsTests: XCTestCase {
         source.bedWidth = 300
         let printer = try presets.addPrinter(from: source, named: "Shop Voron")
         let filament = try presets.addFilament(from: try XCTUnwrap(ProfileLibrary.filament(id: "pla")), named: "Purple PLA")
+        var strong = try XCTUnwrap(ProfileLibrary.process(id: "std-020"))
+        strong.wallCount = 5
+        let process = try presets.addProcess(from: strong, named: "Strong")
         ProfileLibrary.userPresets = presets
         defer { ProfileLibrary.userPresets = UserPresets() }
 
@@ -64,6 +67,16 @@ final class AdvancedToolsTests: XCTestCase {
         let active = try await server.tool("list_presets", ["kind": "printer"])
         let activeIDs = (active.json["printers"] as? [[String: Any]] ?? []).filter { $0["active"] as? Bool == true }.map { $0["id"] as? String }
         XCTAssertEqual(activeIDs, [printer.id])
+
+        let processes = try XCTUnwrap(list.json["processes"] as? [[String: Any]])
+        XCTAssertEqual(processes.count, ProfileLibrary.processes.count + 1)
+        XCTAssertEqual(processes.filter { $0["custom"] as? Bool == true }.map { $0["id"] as? String }, [process.id])
+        r = try await server.tool("select_preset", ["kind": "process", "id": "strong"])
+        XCTAssertFalse(r.isError, r.text)
+        let settings = try await server.tool("get_settings", ["keys": ["process.wallCount"]])
+        XCTAssertTrue(settings.text.contains("5"), settings.text)
+        let after = try await server.tool("get_project")
+        XCTAssertEqual((after.json["process"] as? [String: Any])?["id"] as? String, process.id)
     }
 
     // MARK: - set_object_properties

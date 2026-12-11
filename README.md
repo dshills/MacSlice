@@ -33,13 +33,13 @@ open build/Build/Products/Release/MacSlice.app
 
 Launch arguments: `--demo` loads a sample cube, `--autoslice` slices on launch.
 
-Run the engine tests (404 across six suites):
+Run the engine tests (410 across six suites):
 
 ```bash
 cd Core && swift test
 ```
 
-Run the app tests (106: the ledger's logic, custom presets, the app state behind it, and the ledger views laid out off screen):
+Run the app tests (110: the ledger's logic, custom presets, the app state behind it, and the ledger views laid out off screen):
 
 ```bash
 xcodebuild -project MacSlice.xcodeproj -scheme MacSlice -derivedDataPath build test
@@ -60,7 +60,7 @@ The window follows the Lathe design language it shares with its companion app Ma
 - **Projects:** File ▸ Save writes a `.3mf` holding the models, transforms, settings, per-object options and paint. Other slicers open it as a plain 3MF.
 - **Objects:** each object has a type (model, modifier, support blocker, support enforcer), a filament slot, and optional per-object overrides (walls, infill, seam, speeds, flow). A modifier changes the infill of whatever it overlaps.
 - **Filaments:** *Add Filament* in the ledger adds a slot; assign objects to slots for multi-colour or multi-material prints.
-- **Your own printers and filaments:** set a printer or filament up the way you want it (start from one of the generic ones if yours is not listed), then choose *Save as New Printer…* or *Save as New Filament…* at the bottom of its menu in the ledger. A custom preset's menu also offers *Save Changes*, *Rename* and *Delete*. Deleting one never changes a plate or project that uses it: they keep its values.
+- **Your own presets:** set a printer, filament or process up the way you want it (start from one of the generic printers if yours is not listed), then choose *Save as New Printer…*, *Save as New Filament…* or *Save as New Process…* at the bottom of its menu in the ledger. A custom preset's menu also offers *Save Changes*, *Rename* and *Delete*. Deleting one never changes a plate or project that uses it: they keep its values.
 - **Paint:** the brush in the toolbar (or View ▸ Paint Supports / Paint Seam) paints where supports must or must not go, and where the seam should or should not sit.
 - **Calibration:** the Calibration menu sets up a temperature tower, pressure-advance tower, retraction test, max-flow tower, flow-rate tiles or first-layer patches, and explains how to read the result.
 - **Send to printer:** set the print server in Settings ▸ Printer Connection (OctoPrint, PrusaLink or Klipper/Moonraker), then use the paper-plane button. The API key is kept in the Keychain.
@@ -80,7 +80,7 @@ The window follows the Lathe design language it shares with its companion app Ma
 | Modes | Spiral vase |
 | Motion | Retraction, z-hop, retract only when crossing walls, nearest-neighbour path ordering, per-feature speeds and accelerations, volumetric flow limit, minimum layer time and fan control |
 | Output | Marlin, Klipper and RepRapFirmware G-code, optional arc fitting (G2/G3), pressure advance, filament estimate, time estimate from a firmware-style motion planner (Marlin jerk or Klipper corner velocity, start and end G-code included), cooling that caps the fastest moves first on short layers and ramps the fan with layer time, PrusaSlicer/Cura-style header comments |
-| Profiles | 28 printers, 14 filaments, 14 process presets. The Original Prusa MK3S/MK3S+ profile, Prusament PLA/PETG and the three `@MK3S` process presets use the values from Prusa's own PrusaSlicer bundle. Projects and the app's saved settings store each profile as its preset plus the values you changed, so later corrections to a preset reach saved work. A printer or filament can be saved under a name of your own from its menu in the ledger, edits and colour included; custom presets are listed first in the menu, can be renamed, updated and deleted, and are kept between launches. |
+| Profiles | 28 printers, 14 filaments, 14 process presets. The Original Prusa MK3S/MK3S+ profile, Prusament PLA/PETG and the three `@MK3S` process presets use the values from Prusa's own PrusaSlicer bundle. Projects and the app's saved settings store each profile as its preset plus the values you changed, so later corrections to a preset reach saved work. A printer, filament or process can be saved under a name of your own from its menu in the ledger, edits (and a filament's colour) included; custom presets are listed first in the menu, can be renamed, updated and deleted, and are kept between launches. |
 
 Speed on an M4 Pro (release build): a 20 mm cube slices in about 10 ms; a 1-million-triangle, 50 MB STL loads, slices and writes 13.7 MB of G-code in about 0.6 s.
 
@@ -108,7 +108,7 @@ The server status and these commands are also under the **AI** toolbar button an
 macslice slice model.stl -o model.gcode --printer bambu-a1 --filament pla --process std-020 --set process.infillPattern=gyroid
 ```
 
-`macslice presets` and `macslice settings` list the available ids and setting keys; printers and filaments saved in the app are listed too, under their `custom-…` ids. `--arrange` lays several models out on the plate; `--json` prints the report as JSON. `--slots pla,petg` prints the Nth model from the Nth filament; `--project file.3mf` slices a saved project and `--save-project out.3mf` writes one.
+`macslice presets` and `macslice settings` list the available ids and setting keys; presets saved in the app are listed too, under their `custom-…` ids. `--arrange` lays several models out on the plate; `--json` prints the report as JSON. `--slots pla,petg` prints the Nth model from the Nth filament; `--project file.3mf` slices a saved project and `--save-project out.3mf` writes one.
 
 ```bash
 macslice calibrate temperature_tower -o tower.gcode --printer prusa-mk3s --filament prusament-pla

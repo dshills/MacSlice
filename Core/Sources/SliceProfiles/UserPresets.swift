@@ -1,7 +1,7 @@
 import Foundation
 import SliceKit
 
-/// Printers and filaments the user saved under their own names, next to the built-in ones.
+/// Printers, filaments and process presets the user saved under their own names, next to the built-in ones.
 ///
 /// A custom preset is a complete profile with an id of its own (`custom-…`). Everything that looks a
 /// preset up — the menus, saved settings, project files, the MCP tools — finds it through
@@ -10,13 +10,15 @@ import SliceKit
 public struct UserPresets: Equatable, Sendable {
     public var printers: [PrinterProfile]
     public var filaments: [FilamentProfile]
+    public var processes: [ProcessProfile]
 
-    public init(printers: [PrinterProfile] = [], filaments: [FilamentProfile] = []) {
+    public init(printers: [PrinterProfile] = [], filaments: [FilamentProfile] = [], processes: [ProcessProfile] = []) {
         self.printers = printers
         self.filaments = filaments
+        self.processes = processes
     }
 
-    public var isEmpty: Bool { printers.isEmpty && filaments.isEmpty }
+    public var isEmpty: Bool { printers.isEmpty && filaments.isEmpty && processes.isEmpty }
 
     /// Vendor every custom printer is filed under in the printer menu.
     public static let vendor = "Custom"
@@ -46,6 +48,10 @@ public struct UserPresets: Equatable, Sendable {
         Self.problem(with: name, taken: ProfileLibrary.filaments.map(\.name) + filaments.filter { $0.id != id }.map(\.name))
     }
 
+    public func problem(withProcessName name: String, ignoring id: String? = nil) -> NameProblem? {
+        Self.problem(with: name, taken: ProfileLibrary.processes.map(\.name) + processes.filter { $0.id != id }.map(\.name))
+    }
+
     private static func problem(with name: String, taken: [String]) -> NameProblem? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return .empty }
@@ -60,6 +66,10 @@ public struct UserPresets: Equatable, Sendable {
 
     public func suggestedFilamentName(from base: String) -> String {
         Self.suggestion(from: base) { problem(withFilamentName: $0) == nil }
+    }
+
+    public func suggestedProcessName(from base: String) -> String {
+        Self.suggestion(from: base) { problem(withProcessName: $0) == nil }
     }
 
     private static func suggestion(from base: String, isFree: (String) -> Bool) -> String {
@@ -146,6 +156,41 @@ public struct UserPresets: Equatable, Sendable {
         return filaments.remove(at: i)
     }
 
+    // MARK: Processes
+
+    @discardableResult
+    public mutating func addProcess(from profile: ProcessProfile, named name: String) throws -> ProcessProfile {
+        if let problem = problem(withProcessName: name) { throw problem }
+        var new = profile
+        new.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        new.id = Self.freeID(for: new.name, taken: Set(ProfileLibrary.processes.map(\.id) + processes.map(\.id)))
+        processes.append(new)
+        return new
+    }
+
+    @discardableResult
+    public mutating func updateProcess(_ profile: ProcessProfile) -> Bool {
+        guard let i = processes.firstIndex(where: { $0.id == profile.id }) else { return false }
+        var new = profile
+        new.name = processes[i].name
+        processes[i] = new
+        return true
+    }
+
+    @discardableResult
+    public mutating func renameProcess(id: String, to name: String) throws -> ProcessProfile? {
+        guard let i = processes.firstIndex(where: { $0.id == id }) else { return nil }
+        if let problem = problem(withProcessName: name, ignoring: id) { throw problem }
+        processes[i].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return processes[i]
+    }
+
+    @discardableResult
+    public mutating func removeProcess(id: String) -> ProcessProfile? {
+        guard let i = processes.firstIndex(where: { $0.id == id }) else { return nil }
+        return processes.remove(at: i)
+    }
+
     // MARK: Ids
 
     /// "custom-my-voron", then "custom-my-voron-2" … — readable, so the id works on the command line
@@ -189,7 +234,7 @@ public extension ProfileLibrary {
     private static let userBox = UserPresetBox()
 
     /// The custom presets in force. The app sets this at launch and whenever the user saves, renames
-    /// or deletes one; `printer(id:)` and `filament(id:)` look here after the built-in presets.
+    /// or deletes one; `printer(id:)`, `filament(id:)` and `process(id:)` look here after the built-in presets.
     static var userPresets: UserPresets {
         get { userBox.get() }
         set { userBox.set(newValue) }
@@ -199,6 +244,13 @@ public extension ProfileLibrary {
     static var allPrinters: [PrinterProfile] { printers + userPresets.printers }
     /// Built-in filaments followed by the custom ones.
     static var allFilaments: [FilamentProfile] { filaments + userPresets.filaments }
+
+    /// Built-in process presets followed by the custom ones.
+    static var allProcesses: [ProcessProfile] { processes + userPresets.processes }
+
+    static func isCustomProcess(id: String) -> Bool {
+        userPresets.processes.contains { $0.id == id }
+    }
 
     static func isCustomPrinter(id: String) -> Bool {
         userPresets.printers.contains { $0.id == id }
@@ -213,7 +265,7 @@ public extension ProfileLibrary {
 
 /// The custom presets as the app keeps them between launches, in a `UserDefaults` domain.
 ///
-///     { "format": 1, "printers": [ { …every field… } ], "filaments": [ … ] }
+///     { "format": 1, "printers": [ { …every field… } ], "filaments": [ … ], "processes": [ … ] }
 ///
 /// Each preset is saved in full. Loading lays the saved fields over a plain profile, so a preset
 /// saved by a build with fewer settings still loads, with the newer settings at their defaults.
@@ -245,6 +297,7 @@ public struct UserPresetStore {
             "format": .number(Double(formatVersion)),
             "printers": .array(presets.printers.compactMap { JSONValue(encoding: $0) }),
             "filaments": .array(presets.filaments.compactMap { JSONValue(encoding: $0) }),
+            "processes": .array(presets.processes.compactMap { JSONValue(encoding: $0) }),
         ]).data(pretty: false)
     }
 
@@ -269,6 +322,14 @@ public struct UserPresetStore {
             guard let filament = profile(entry, over: plainFilament, as: FilamentProfile.self),
                   !filament.id.isEmpty, !filament.name.isEmpty, filamentIDs.insert(filament.id).inserted else { continue }
             out.filaments.append(filament)
+        }
+
+        var processIDs = Set(ProfileLibrary.processes.map(\.id))
+        let plainProcess = JSONValue(encoding: ProcessProfile(id: "", name: ""))?.object ?? [:]
+        for entry in root["processes"]?.array ?? [] {
+            guard let process = profile(entry, over: plainProcess, as: ProcessProfile.self),
+                  !process.id.isEmpty, !process.name.isEmpty, processIDs.insert(process.id).inserted else { continue }
+            out.processes.append(process)
         }
         return out
     }

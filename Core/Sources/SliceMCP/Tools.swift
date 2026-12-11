@@ -89,8 +89,10 @@ enum ToolCatalog {
                     }
                 }
                 if kind == nil || kind == "process" {
-                    out["processes"] = ProfileLibrary.processes.map { p -> [String: Any] in
-                        var d = Describe.process(p); d["active"] = p.id == s.process.id; return d
+                    out["processes"] = ProfileLibrary.allProcesses.map { p -> [String: Any] in
+                        var d = Describe.process(p); d["active"] = p.id == s.process.id
+                        if ProfileLibrary.isCustomProcess(id: p.id) { d["custom"] = true }
+                        return d
                     }
                 }
                 return .json(out)
@@ -156,7 +158,7 @@ enum ToolCatalog {
                                         "filament_slots": Describe.filamentSlots(model)])
                     }
                 case "process":
-                    let p = try pick(ProfileLibrary.processes, id: \.id, name: \.name)
+                    let p = try pick(ProfileLibrary.allProcesses, id: \.id, name: \.name)
                     box = try await server.host.update { model in
                         model.settings.process = p
                         return JSONBox(["selected": Describe.process(p)])

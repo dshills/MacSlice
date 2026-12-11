@@ -20,6 +20,7 @@ final class UserPresetsTests: XCTestCase {
 
     private var klipper: PrinterProfile { ProfileLibrary.printer(id: "generic-klipper-235")! }
     private var pla: FilamentProfile { ProfileLibrary.filament(id: "pla")! }
+    private var standard: ProcessProfile { ProfileLibrary.process(id: "std-020")! }
 
     // MARK: Adding
 
@@ -124,6 +125,99 @@ final class UserPresetsTests: XCTestCase {
         XCTAssertEqual(presets.removePrinter(id: added.id), added)
         XCTAssertNil(presets.removePrinter(id: added.id))
         XCTAssertTrue(presets.isEmpty)
+    }
+
+    // MARK: Processes
+
+    func testAddedProcessKeepsItsValuesUnderANewNameAndID() throws {
+        var source = standard
+        source.layerHeight = 0.16
+        source.wallCount = 4
+        var presets = UserPresets()
+        let added = try presets.addProcess(from: source, named: " Strong 0.16 ")
+
+        XCTAssertEqual(added.id, "custom-strong-0-16")
+        XCTAssertEqual(added.name, "Strong 0.16")
+        var expected = source
+        expected.id = added.id; expected.name = added.name
+        XCTAssertEqual(added, expected, "nothing but the id and name should change")
+        XCTAssertEqual(presets.processes, [added])
+        XCTAssertFalse(presets.isEmpty)
+    }
+
+    func testProcessNamesAreCheckedAgainstProcessesOnly() throws {
+        var presets = UserPresets()
+        XCTAssertEqual(presets.problem(withProcessName: standard.name.uppercased()), .taken)
+        XCTAssertEqual(presets.problem(withProcessName: " "), .empty)
+        XCTAssertNil(presets.problem(withProcessName: pla.name), "a filament's name is free for a process")
+        try presets.addProcess(from: standard, named: "Mine")
+        XCTAssertThrowsError(try presets.addProcess(from: standard, named: "MINE"))
+        XCTAssertEqual(presets.suggestedProcessName(from: standard.name), "\(standard.name) Copy")
+    }
+
+    func testProcessUpdateRenameAndRemove() throws {
+        var presets = UserPresets()
+        var edited = try presets.addProcess(from: standard, named: "Mine")
+        edited.infillDensity = 42
+        edited.name = "Something else"
+        XCTAssertTrue(presets.updateProcess(edited))
+        XCTAssertEqual(presets.processes.first?.infillDensity, 42)
+        XCTAssertEqual(presets.processes.first?.name, "Mine")
+        XCTAssertFalse(presets.updateProcess(standard), "a built-in preset cannot be overwritten")
+
+        XCTAssertEqual(try presets.renameProcess(id: edited.id, to: "Draft")?.name, "Draft")
+        XCTAssertThrowsError(try presets.renameProcess(id: edited.id, to: standard.name))
+        XCTAssertEqual(presets.removeProcess(id: edited.id)?.id, edited.id)
+        XCTAssertTrue(presets.isEmpty)
+    }
+
+    func testLibraryFindsCustomProcessesAndTheyCannotShadowBuiltInOnes() throws {
+        var presets = UserPresets()
+        let process = try presets.addProcess(from: standard, named: "Mine")
+        var impostor = standard
+        impostor.layerHeight = 0.9
+        presets.processes.append(impostor)
+        ProfileLibrary.userPresets = presets
+
+        XCTAssertEqual(ProfileLibrary.process(id: process.id), process)
+        XCTAssertEqual(ProfileLibrary.process(id: standard.id)?.layerHeight, standard.layerHeight)
+        XCTAssertTrue(ProfileLibrary.isCustomProcess(id: process.id))
+        XCTAssertEqual(ProfileLibrary.allProcesses.count, ProfileLibrary.processes.count + 2)
+        XCTAssertEqual(ProfileLibrary.processes.count, 14, "the built-in list itself does not grow")
+    }
+
+    func testProcessesAreStoredAndASettingsSaveRefersToThem() throws {
+        var presets = UserPresets()
+        var source = standard
+        source.layerHeight = 0.16
+        let process = try presets.addProcess(from: source, named: "Mine")
+        let store = UserPresetStore(defaults: defaults)
+        store.save(presets)
+        XCTAssertEqual(store.load(), presets)
+        XCTAssertEqual(UserPresetStore.decode(try XCTUnwrap(UserPresetStore.encode(UserPresets(processes: [standard])))).processes, [],
+                       "an entry carrying a built-in id is left out")
+
+        ProfileLibrary.userPresets = presets
+        var settings = ProfileLibrary.defaultSettings
+        settings.process = process
+        settings.process.wallCount = 5
+        let references = SettingsArchive.references(for: settings, presets: ProfileLibrary.catalog)
+        XCTAssertEqual(references.object?["process"]?.object?["preset"]?.string, process.id)
+        XCTAssertEqual(references.object?["process"]?.object?["changes"]?.object?.keys.sorted(), ["wallCount"])
+
+        SettingsStore(defaults: defaults).save(settings)
+        ProfileLibrary.userPresets = UserPresets()
+        XCTAssertEqual(SettingsStore(defaults: defaults).load().process, settings.process,
+                       "a deleted preset leaves the profile as it was saved")
+    }
+
+    func testPresetsSavedBeforeProcessesExistedStillLoad() throws {
+        var presets = UserPresets()
+        try presets.addPrinter(from: klipper, named: "Mine")
+        var root = try XCTUnwrap(JSONValue(data: try XCTUnwrap(UserPresetStore.encode(presets)))?.object)
+        root["processes"] = nil
+        let loaded = UserPresetStore.decode(try XCTUnwrap(JSONValue.object(root).data(pretty: false)))
+        XCTAssertEqual(loaded, presets)
     }
 
     // MARK: Library

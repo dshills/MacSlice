@@ -197,6 +197,7 @@ struct ProfileSection: View {
         switch (naming.purpose, naming.kind) {
         case (.saveNew, .printer): state.savePrinterAsPreset(named: name)
         case (.saveNew(let slot), .filament): state.saveFilamentAsPreset(named: name, slot: slot)
+        case (.saveNew, .process): state.saveProcessAsPreset(named: name)
         case (.rename(let id), _): state.renamePreset(naming.kind, id: id, to: name)
         }
     }
@@ -214,7 +215,11 @@ struct ProfileSection: View {
         if isCustom {
             if differs {
                 Button("Save Changes to “\(name)”") {
-                    if kind == .printer { state.updatePrinterPreset() } else { state.updateFilamentPreset(slot: slot) }
+                    switch kind {
+                    case .printer: state.updatePrinterPreset()
+                    case .filament: state.updateFilamentPreset(slot: slot)
+                    case .process: state.updateProcessPreset()
+                    }
                 }
             }
             Button("Rename “\(name)”…") {
@@ -283,10 +288,22 @@ struct ProfileSection: View {
                         if ProfileLibrary.process(id: settings.process.id) == nil {
                             Text(settings.process.name).tag(settings.process.id)
                         }
-                        ForEach(ProfileLibrary.processes) { process in
-                            Text(process.name).tag(process.id)
+                        if !state.userPresets.processes.isEmpty {
+                            Section(UserPresets.vendor) {
+                                ForEach(state.userPresets.processes) { process in
+                                    Text(process.name).tag(process.id)
+                                }
+                            }
+                        }
+                        Section {
+                            ForEach(ProfileLibrary.processes) { process in
+                                Text(process.name).tag(process.id)
+                            }
                         }
                     }
+                } commands: {
+                    presetCommands(kind: .process, slot: 0, presetID: settings.process.id, name: settings.process.name,
+                                   isCustom: state.isProcessCustom, differs: state.processDiffersFromItsPreset)
                 }
             }
         }

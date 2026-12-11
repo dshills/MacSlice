@@ -22,8 +22,9 @@ public enum ProfileLibrary {
         filaments.first { $0.id == id } ?? userPresets.filaments.first { $0.id == id }
     }
 
+    /// A process preset by id: a built-in one, or one the user saved (`userPresets`).
     public static func process(id: String) -> ProcessProfile? {
-        processes.first { $0.id == id }
+        processes.first { $0.id == id } ?? userPresets.processes.first { $0.id == id }
     }
 
     /// Printers grouped by vendor, preserving library order (for menus).

@@ -3,7 +3,7 @@ import SwiftUI
 /// What the name sheet is being asked for.
 struct PresetNaming: Identifiable {
     enum Purpose {
-        /// Save the profile in `slot` (0 for the printer and the main filament) under a new name.
+        /// Save the profile in `slot` (0 for the printer, the process and the main filament) under a new name.
         case saveNew(slot: Int)
         case rename(presetID: String)
     }
@@ -26,6 +26,8 @@ struct PresetNaming: Identifiable {
             return "Saves this printer as it is now, with your changes, as a new entry in the Printer menu."
         case (.saveNew, .filament):
             return "Saves this filament as it is now, with your changes and its colour, as a new entry in the Filament menu."
+        case (.saveNew, .process):
+            return "Saves these process settings as they are now, with your changes, as a new entry in the Process menu."
         case (.rename, _):
             return "Projects that use this preset keep using it under the new name."
         }

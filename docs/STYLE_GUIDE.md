@@ -116,7 +116,7 @@ Label left in `rowFont`, info button, control flush right. Minimum height 22 pt,
 
 A full-width pop-up for a choice that owns its own row (printer, filament, process): the current choice in `rowFont` on `window` with a hairline stroke, radius 6, 22 pt tall, a small up-down chevron at the trailing edge. Menus stacked in a column are always the same width, whatever their text. The options are an ordinary `Picker` inside it, so the current one is ticked. Small right-aligned choices inside a setting row stay system pop-up buttons.
 
-Commands that act on the choice itself go under the options, after a divider (`commands:`): the printer and filament menus end with *Save as New…* and, for a custom preset, *Save Changes to “name”*, *Rename “name”…* and *Delete “name”…*. A command that needs more from the user ends in an ellipsis. Custom presets are listed first, in a section called Custom.
+Commands that act on the choice itself go under the options, after a divider (`commands:`): the printer, filament and process menus end with *Save as New…* and, for a custom preset, *Save Changes to “name”*, *Rename “name”…* and *Delete “name”…*. A command that needs more from the user ends in an ellipsis. Custom presets are listed first, in a section called Custom.
 
 ### Sheets (`PresetSheets.swift`, `SendToPrinterSheet.swift`)
 

@@ -81,7 +81,7 @@ func runPresets(_ args: [String]) {
     }
     if kind == nil || kind == "process" {
         print("PROCESSES")
-        for p in ProfileLibrary.processes {
+        for p in ProfileLibrary.allProcesses {
             print("  \(pad(p.id, 28)) \(pad(p.name, 34)) \(p.layerHeight) mm layers, \(p.wallCount) walls, \(Int(p.infillDensity))% \(p.infillPattern.rawValue)")
         }
     }

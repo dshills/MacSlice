@@ -2,12 +2,13 @@ import Foundation
 import SliceKit
 import SliceProfiles
 
-/// Custom presets: saving the printer or a filament as it stands under a name of its own, and
+/// Custom presets: saving the printer, a filament or the process as it stands under a name of its own, and
 /// renaming, updating and deleting those. The presets themselves live in `userPresets`.
 extension AppState {
     enum PresetKind: String {
         case printer
         case filament
+        case process
 
         var title: String { rawValue.capitalized }
     }
@@ -40,6 +41,15 @@ extension AppState {
         return saved != current
     }
 
+    var isProcessCustom: Bool {
+        userPresets.processes.contains { $0.id == project.settings.process.id }
+    }
+
+    var processDiffersFromItsPreset: Bool {
+        guard let saved = userPresets.processes.first(where: { $0.id == project.settings.process.id }) else { return false }
+        return saved != project.settings.process
+    }
+
     /// Why `name` cannot be used for a preset of this kind, in words for the user; nil when it can.
     /// `id` is the preset being renamed, whose own name is allowed.
     func presetNameProblem(_ name: String, kind: PresetKind, renaming id: String? = nil) -> String? {
@@ -47,6 +57,7 @@ extension AppState {
         switch kind {
         case .printer: problem = userPresets.problem(withPrinterName: name, ignoring: id)
         case .filament: problem = userPresets.problem(withFilamentName: name, ignoring: id)
+        case .process: problem = userPresets.problem(withProcessName: name, ignoring: id)
         }
         switch problem {
         case nil: return nil
@@ -59,6 +70,7 @@ extension AppState {
         switch kind {
         case .printer: return userPresets.suggestedPrinterName(from: project.settings.printer.name)
         case .filament: return userPresets.suggestedFilamentName(from: filament(inSlot: slot)?.name ?? "")
+        case .process: return userPresets.suggestedProcessName(from: project.settings.process.name)
         }
     }
 
@@ -92,6 +104,16 @@ extension AppState {
         return true
     }
 
+    /// Saves the process settings as they stand as a new preset and switches to it.
+    @discardableResult
+    func saveProcessAsPreset(named name: String) -> Bool {
+        var presets = userPresets
+        guard let preset = try? presets.addProcess(from: project.settings.process, named: name) else { return false }
+        userPresets = presets
+        edit("Save Process Preset") { $0.settings.process = preset }
+        return true
+    }
+
     /// Writes the printer's current values into the custom preset it is based on.
     func updatePrinterPreset() {
         var presets = userPresets
@@ -103,6 +125,12 @@ extension AppState {
         guard let current = filament(inSlot: slot) else { return }
         var presets = userPresets
         guard presets.updateFilament(current) else { return }
+        userPresets = presets
+    }
+
+    func updateProcessPreset() {
+        var presets = userPresets
+        guard presets.updateProcess(project.settings.process) else { return }
         userPresets = presets
     }
 
@@ -120,10 +148,18 @@ extension AppState {
         case .filament:
             guard let renamed = try? presets.renameFilament(id: id, to: name) else { return false }
             newName = renamed.name
+        case .process:
+            guard let renamed = try? presets.renameProcess(id: id, to: name) else { return false }
+            newName = renamed.name
         }
         userPresets = presets
         let settings = project.settings
-        let inUse = kind == .printer ? settings.printer.id == id : settings.filamentSlots.contains { $0.id == id }
+        let inUse: Bool
+        switch kind {
+        case .printer: inUse = settings.printer.id == id
+        case .filament: inUse = settings.filamentSlots.contains { $0.id == id }
+        case .process: inUse = settings.process.id == id
+        }
         guard inUse else { return true }
         edit("Rename \(kind.title) Preset") { model in
             switch kind {
@@ -134,6 +170,8 @@ extension AppState {
                 for i in model.settings.extraFilaments.indices where model.settings.extraFilaments[i].id == id {
                     model.settings.extraFilaments[i].name = newName
                 }
+            case .process:
+                model.settings.process.name = newName
             }
         }
         return true
@@ -146,6 +184,7 @@ extension AppState {
         switch kind {
         case .printer: presets.removePrinter(id: id)
         case .filament: presets.removeFilament(id: id)
+        case .process: presets.removeProcess(id: id)
         }
         userPresets = presets
     }
