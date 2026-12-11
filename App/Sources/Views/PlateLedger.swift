@@ -99,26 +99,19 @@ struct ObjectsLedger: View {
     private func select(_ id: UUID) {
         listFocused = true
         let flags = NSEvent.modifierFlags
-        let ids = state.project.objects.map(\.id)
-        if flags.contains(.command) {
-            if state.selection.contains(id) { state.selection.remove(id) } else { state.selection.insert(id) }
-            anchorID = id
-        } else if flags.contains(.shift), let anchor = anchorID,
-                  let from = ids.firstIndex(of: anchor), let to = ids.firstIndex(of: id) {
-            state.selection = Set(ids[min(from, to)...max(from, to)])
-        } else {
-            state.selection = [id]
-            anchorID = id
-        }
+        apply(PlateSelection.click(id, in: state.project.objects.map(\.id), selection: state.selection, anchor: anchorID,
+                                   command: flags.contains(.command), shift: flags.contains(.shift)))
     }
 
     private func step(_ delta: Int) {
-        let ids = state.project.objects.map(\.id)
-        guard !ids.isEmpty else { return }
-        let current = ids.lastIndex { state.selection.contains($0) }
-        let next = min(ids.count - 1, max(0, (current ?? (delta > 0 ? -1 : ids.count)) + delta))
-        state.selection = [ids[next]]
-        anchorID = ids[next]
+        guard let outcome = PlateSelection.step(delta, in: state.project.objects.map(\.id), selection: state.selection)
+        else { return }
+        apply(outcome)
+    }
+
+    private func apply(_ outcome: PlateSelection.Outcome) {
+        state.selection = outcome.selection
+        anchorID = outcome.anchor
     }
 
     @ViewBuilder

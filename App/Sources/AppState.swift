@@ -83,13 +83,13 @@ final class AppState: ObservableObject {
 
     // MARK: Network printing (logic in AppState+Network.swift)
 
-    @Published var printHost: PrintHostConfig = AppState.storedPrintHost() {
+    @Published var printHost: PrintHostConfig {
         didSet { if printHost != oldValue { persistPrintHost() } }
     }
 
     // MARK: Project file (logic in AppState+Document.swift)
 
-    @Published var document = DocumentState(recents: AppState.storedRecentDocuments()) {
+    @Published var document: DocumentState {
         didSet { documentStateDidChange(from: oldValue) }
     }
 
@@ -128,7 +128,8 @@ final class AppState: ObservableObject {
 
     // MARK: Private
 
-    private let defaults = UserDefaults.standard
+    /// Where preferences are read and saved. The app uses the standard domain; tests pass their own.
+    let defaults: UserDefaults
     private var documentRevision = 0
     private var currentToken: CancelToken?
     private var autoSliceTask: Task<Void, Never>?
@@ -165,7 +166,8 @@ final class AppState: ObservableObject {
 
     // MARK: Init
 
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         defaults.register(defaults: [
             Keys.autoSlice: true,
             Keys.switchToPreview: true,
@@ -178,6 +180,8 @@ final class AppState: ObservableObject {
         // A calibration sweep belongs to the plate it was set up for, not to the next launch.
         settings.process.calibration = .none
         project = ProjectModel(objects: [], settings: settings)
+        printHost = AppState.storedPrintHost(in: defaults)
+        document = DocumentState(recents: AppState.storedRecentDocuments(in: defaults))
         showOverhangs = defaults.bool(forKey: Keys.showOverhangs)
         showAdvancedSettings = defaults.bool(forKey: Keys.showAdvanced)
         autoSlice = defaults.bool(forKey: Keys.autoSlice)

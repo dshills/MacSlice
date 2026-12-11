@@ -71,7 +71,7 @@ extension AppState {
 
     func documentStateDidChange(from old: DocumentState) {
         if document.recents != old.recents {
-            UserDefaults.standard.set(document.recents.map(\.path), forKey: recentProjectsKey)
+            defaults.set(document.recents.map(\.path), forKey: recentProjectsKey)
         }
         syncDocumentWindow()
     }
@@ -85,8 +85,8 @@ extension AppState {
         if window.representedURL != document.url { window.representedURL = document.url }
     }
 
-    nonisolated static func storedRecentDocuments() -> [URL] {
-        let paths = UserDefaults.standard.stringArray(forKey: recentProjectsKey) ?? []
+    nonisolated static func storedRecentDocuments(in defaults: UserDefaults) -> [URL] {
+        let paths = defaults.stringArray(forKey: recentProjectsKey) ?? []
         return paths.prefix(maxRecentProjects)
             .filter { FileManager.default.fileExists(atPath: $0) }
             .map { URL(fileURLWithPath: $0) }

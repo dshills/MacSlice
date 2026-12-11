@@ -209,10 +209,13 @@ The outer wall is cyan because it is the surface the print is judged by; travel 
 - Every pill has a label (`label:`), and the inline editor carries the same one.
 - A list line is one element: pressing it selects; hide/show and rename are named actions.
 - Collapsible headers announce "collapsed" or "expanded"; plain headers have the header trait.
-- Decorative pieces (hairlines, line numbers, the viewport caption) are hidden from assistive tools.
+- Decorative pieces (hairlines, line numbers, the viewport caption, the symbol in a section header) are hidden from assistive tools. A symbol left visible is read out by its own name.
+- Every control has a name: a text field or switch whose visible label is separate text gets an `accessibilityLabel`.
 - Colour swatches carry a faint ink edge so the palest ones stay visible on the light ledger.
 - Never signal state by colour alone: the health card always has words, an edited setting has a dot and a revert button, an out-of-bounds object has an icon.
 - Use `.allowsHitTesting(false)` rather than `.disabled` on a read-out that has no action, so its text is not dimmed.
+
+The app tests (`App/Tests/LedgerViewTests.swift`) hold the ledger to these: they lay it out off screen in every tab and both modes, and fail on a control with no name, a heading that is not a section title, or anything reaching past the ledger's 300 pt minimum width. `LatheTokenTests.swift` checks the text colours against both surfaces in both appearances.
 
 ## Do and don't
 
@@ -234,6 +237,7 @@ The outer wall is cyan because it is the surface the print is judged by; travel 
 | `App/Sources/Views/Lathe.swift` | Tokens, fonts, headers, line numbers, value rows, button styles, viewport caption |
 | `App/Sources/Views/Components.swift` | `NumberField` pill, `GlassPanel`, `OverlayIconButton`, layer range slider |
 | `App/Sources/Views/LedgerView.swift` | Ledger structure, tabs, health card |
+| `App/Sources/Views/LedgerLogic.swift` | What the ledger decides, apart from how it is drawn: health card status, list selection, which settings a tab lists, pill text |
 | `App/Sources/Views/PlateLedger.swift` | Plate Ledger, transform values |
 | `App/Sources/Views/SettingsLedger.swift`, `SettingRow.swift` | Profile pickers, settings sections and rows |
 | `App/Sources/Views/PreviewOverlays.swift` | Toolpath Ledger, print summary, layer slider, transport bar |
@@ -241,3 +245,4 @@ The outer wall is cyan because it is the surface the print is judged by; travel 
 | `App/Sources/Utilities.swift` | `MathExpression`, the sums a pill accepts |
 | `Core/Sources/SliceRender/Types.swift`, `Renderer.swift`, `Shaders.swift` | Toolpath and paint palettes, bed, grid and backdrop |
 | `App/Resources/Assets.xcassets/AccentColor.colorset` | App accent (`linear`) |
+| `App/Tests/` | Tests for all of the above; they run without launching the app |

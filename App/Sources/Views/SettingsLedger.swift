@@ -19,9 +19,11 @@ struct SettingsLedger: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
                         .foregroundStyle(Lathe.secondary)
+                        .accessibilityHidden(true)
                     TextField("Search settings", text: $search)
                         .textFieldStyle(.plain)
                         .font(Lathe.rowFont)
+                        .accessibilityLabel("Search settings")
                     if !search.isEmpty {
                         Button {
                             search = ""
@@ -46,6 +48,7 @@ struct SettingsLedger: View {
                     .lineLimit(1)
                     .fixedSize()
                     .help("Show every setting, including expert options")
+                    .accessibilityLabel("Advanced settings")
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
@@ -137,38 +140,8 @@ struct SettingsLedger: View {
     }
 
     private var visibleSections: [SettingsSection] {
-        let showAdvanced = state.showAdvancedSettings
-        if isSearching {
-            let needle = search.trimmingCharacters(in: .whitespaces).lowercased()
-            let matches = SettingsSchema.all.filter { d in
-                (showAdvanced || !d.isAdvanced)
-                    && (d.label.lowercased().contains(needle) || d.key.lowercased().contains(needle)
-                        || d.group.lowercased().contains(needle) || d.help.lowercased().contains(needle))
-            }
-            var order: [String] = []
-            var grouped: [String: [SettingDescriptor]] = [:]
-            for d in matches {
-                let id = "\(d.category.rawValue)/\(d.group)"
-                if grouped[id] == nil { order.append(id) }
-                grouped[id, default: []].append(d)
-            }
-            return order.compactMap { id in
-                guard let items = grouped[id], let first = items.first else { return nil }
-                return SettingsSection(id: id, title: "\(first.category.rawValue.capitalized) · \(first.group)", descriptors: items)
-            }
-        }
-        return SettingsSchema.groups(in: category).compactMap { group in
-            let items = SettingsSchema.descriptors(in: category, group: group).filter { showAdvanced || !$0.isAdvanced }
-            guard !items.isEmpty else { return nil }
-            return SettingsSection(id: "\(category.rawValue)/\(group)", title: group, descriptors: items)
-        }
+        SettingsSection.visible(in: category, search: search, showAdvanced: state.showAdvancedSettings)
     }
-}
-
-struct SettingsSection: Identifiable {
-    let id: String
-    let title: String
-    let descriptors: [SettingDescriptor]
 }
 
 // MARK: - Preset pickers

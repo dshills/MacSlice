@@ -141,18 +141,11 @@ private struct FittedHeightKey: PreferenceKey {
 struct HealthCard: View {
     @EnvironmentObject private var state: AppState
 
-    private struct Status {
-        var headline: String?
-        var text: String
-        var color: Color
-        var help: String
-        var action: (() -> Void)?
-    }
-
     var body: some View {
-        let status = currentStatus
+        let status = state.healthStatus
+        let color = Self.color(for: status.tone)
         Button {
-            status.action?()
+            perform(status.action)
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 if let headline = status.headline {
@@ -165,12 +158,12 @@ struct HealthCard: View {
                 }
                 HStack(spacing: 7) {
                     Circle()
-                        .fill(status.color)
+                        .fill(color)
                         .frame(width: 7, height: 7)
                     Text(status.text)
                         .font(Lathe.captionMono)
                         .monospacedDigit()
-                        .foregroundStyle(status.color)
+                        .foregroundStyle(color)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                     Spacer(minLength: 4)
@@ -199,61 +192,21 @@ struct HealthCard: View {
         .animation(.easeInOut(duration: 0.18), value: state.isSliceCurrent)
     }
 
-    private var currentStatus: Status {
-        if state.isSlicing {
-            let percent = Int((state.sliceProgress * 100).rounded())
-            let stage = state.sliceStage.isEmpty ? "Slicing" : state.sliceStage
-            return Status(text: "\(stage) · \(percent)%", color: Lathe.angular,
-                          help: "Slicing. Click to cancel.", action: { state.cancelSlice() })
+    static func color(for tone: HealthStatus.Tone) -> Color {
+        switch tone {
+        case .neutral: return Lathe.secondary
+        case .attention: return Lathe.angular
+        case .good: return Lathe.safe
+        case .bad: return Lathe.removed
         }
-        if let error = state.sliceError {
-            return Status(text: "Slice failed", color: Lathe.removed, help: error, action: { state.sliceNow() })
+    }
+
+    private func perform(_ action: HealthStatus.Action?) {
+        switch action {
+        case .cancelSlice: state.cancelSlice()
+        case .slice: state.sliceNow()
+        case .openPreview: state.mode = .preview
+        case nil: break
         }
-        guard state.hasPrintableObjects else {
-            return Status(text: "Empty plate", color: Lathe.secondary,
-                          help: "Import a model or add a shape to get started.", action: nil)
-        }
-        // An object the printer cannot reach is sliced anyway, so it outranks "Sliced": the print
-        // would fail. The figures stay on show when there is a result.
-        let outside = state.project.objects.filter { $0.isVisible && !state.isInsideBuildVolume($0) }.count
-        let blocked = state.project.objects.filter {
-            $0.isVisible && state.isInsideBuildVolume($0) && state.unprintableArea(under: $0) != nil
-        }.count
-        let result = state.sliceResult
-        let headline = result.map { result -> String in
-            let stats = result.stats
-            return "\(Fmt.duration(stats.totalTime)) · \(Fmt.filamentLength(mm: stats.filamentLength)) · \(Fmt.weight(grams: stats.filamentWeight))"
-        }
-        if outside > 0 {
-            return Status(headline: headline,
-                          text: outside == 1 ? "1 object outside the build volume" : "\(outside) objects outside the build volume",
-                          color: Lathe.removed, help: "The printer cannot reach it. Move every object inside the build volume.",
-                          action: nil)
-        }
-        if blocked > 0 {
-            return Status(headline: headline,
-                          text: blocked == 1 ? "1 object on an unprintable area" : "\(blocked) objects on an unprintable area",
-                          color: Lathe.removed, help: "Part of the bed cannot be printed on. Move the object off the marked area.",
-                          action: nil)
-        }
-        guard let result else {
-            return Status(text: "Not sliced", color: Lathe.angular, help: "Click to slice the plate (⌘R).",
-                          action: { state.sliceNow() })
-        }
-        let stats = result.stats
-        guard state.isSliceCurrent else {
-            return Status(headline: headline, text: "Out of date · slice again", color: Lathe.angular,
-                          help: "The plate changed since it was sliced. Click to slice again (⌘R).",
-                          action: { state.sliceNow() })
-        }
-        let action: (() -> Void)? = state.mode == .preview ? nil : { state.mode = .preview }
-        let help = state.mode == .preview ? "The slice is up to date." : "The slice is up to date. Click to preview it (⌘2)."
-        if result.warnings.isEmpty {
-            return Status(headline: headline, text: "Sliced · \(stats.layerCount) layers · no warnings", color: Lathe.safe,
-                          help: help, action: action)
-        }
-        let count = result.warnings.count
-        return Status(headline: headline, text: "Sliced · \(count == 1 ? "1 warning" : "\(count) warnings")",
-                      color: Lathe.angular, help: result.warnings.joined(separator: "\n"), action: action)
     }
 }

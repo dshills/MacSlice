@@ -137,9 +137,12 @@ struct LedgerHeader<Trailing: View>: View {
                     .font(.system(size: 8.5, weight: .bold))
                     .rotationEffect(.degrees(isCollapsed ? -90 : 0))
                     .frame(width: 9)
+                    .accessibilityHidden(true)
             } else if let symbol {
+                // Decoration: left alone, the symbol's own name ("Burst", "Clock") is read out as a heading.
                 Image(systemName: symbol)
                     .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
             }
             Text(title.uppercased())
                 .font(Lathe.sectionFont)

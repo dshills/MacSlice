@@ -173,7 +173,7 @@ struct SettingRow: View {
                     .buttonStyle(LatheQuietButtonStyle())
                     .help("Edit \(descriptor.label)")
                 } else {
-                    InlineTextField(text: text) { apply(.string($0)) }
+                    InlineTextField(text: text, label: descriptor.label) { apply(.string($0)) }
                         .frame(width: 130)
                 }
             } else {
@@ -226,6 +226,7 @@ struct SettingRow: View {
 /// Single-line text setting that commits on Return or blur.
 private struct InlineTextField: View {
     let text: String
+    let label: String
     let onCommit: (String) -> Bool
 
     @State private var draft = ""
@@ -247,6 +248,7 @@ private struct InlineTextField: View {
             }
             .onChange(of: text) { _, newValue in draft = newValue }
             .onAppear { draft = text }
+            .accessibilityLabel(label)
     }
 
     private func commit() {

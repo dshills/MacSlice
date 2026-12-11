@@ -20,15 +20,15 @@ enum PrinterSendError: LocalizedError {
 extension AppState {
     // MARK: Configuration
 
-    nonisolated static func storedPrintHost() -> PrintHostConfig {
-        guard let data = UserDefaults.standard.data(forKey: printHostDefaultsKey),
+    nonisolated static func storedPrintHost(in defaults: UserDefaults) -> PrintHostConfig {
+        guard let data = defaults.data(forKey: printHostDefaultsKey),
               let config = try? JSONDecoder().decode(PrintHostConfig.self, from: data) else { return PrintHostConfig() }
         return config
     }
 
     func persistPrintHost() {
         guard let data = try? JSONEncoder().encode(printHost) else { return }
-        UserDefaults.standard.set(data, forKey: printHostDefaultsKey)
+        defaults.set(data, forKey: printHostDefaultsKey)
     }
 
     /// True when there is an up-to-date slice and a print server to send it to.

@@ -135,6 +135,34 @@ targets:
         PRODUCT_MODULE_NAME: MacSliceCLI
         PRODUCT_BUNDLE_IDENTIFIER: com.macslice.cli
         SKIP_INSTALL: YES
+  # Tests for the app layer. The app's sources are compiled into the bundle instead of the bundle
+  # being loaded into the app, so running the tests never launches MacSlice: no window opens, the MCP
+  # server does not start, and the app's saved preferences are neither read nor written.
+  MacSliceAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: App/Sources
+      - path: App/Tests
+    dependencies:
+      - package: Core
+        product: SliceKit
+      - package: Core
+        product: SliceIO
+      - package: Core
+        product: SliceProfiles
+      - package: Core
+        product: SliceEngine
+      - package: Core
+        product: SliceRender
+      - package: Core
+        product: SliceMCP
+      - package: Core
+        product: SliceNet
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.macslice.app.tests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   MacSlice:
     build:
@@ -142,5 +170,10 @@ schemes:
         MacSlice: all
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - name: MacSliceAppTests
+          parallelizable: false
     archive:
       config: Release

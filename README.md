@@ -33,11 +33,19 @@ open build/Build/Products/Release/MacSlice.app
 
 Launch arguments: `--demo` loads a sample cube, `--autoslice` slices on launch.
 
-Run the tests (386 across six suites):
+Run the engine tests (386 across six suites):
 
 ```bash
 cd Core && swift test
 ```
+
+Run the app tests (92: the ledger's logic, the app state behind it, and the ledger views laid out off screen):
+
+```bash
+xcodebuild -project MacSlice.xcodeproj -scheme MacSlice -derivedDataPath build test
+```
+
+The app tests never launch MacSlice. They build the app's sources into the test bundle, give each test its own throwaway preferences, and lay views out in a window that is never shown, so they can run while you work and leave your saved settings alone.
 
 ## Using the app
 

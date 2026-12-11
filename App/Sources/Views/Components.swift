@@ -93,22 +93,7 @@ struct NumberField: View {
     }
 
     private var displayText: String {
-        let number = Fmt.number(value, decimals: shownDecimals(for: value))
-        switch unit {
-        case "": return number
-        case "%", "°": return number + unit
-        default: return "\(number) \(unit)"
-        }
-    }
-
-    /// A fine scrub lands on tenths of a step; show that one extra digit rather than hide it.
-    private func shownDecimals(for v: Double) -> Int {
-        let d = max(0, decimals)
-        func isExact(_ digits: Int) -> Bool {
-            let scaled = v * pow(10, Double(digits))
-            return abs(scaled - scaled.rounded()) < 1e-6
-        }
-        return !isExact(d) && isExact(d + 1) ? d + 1 : d
+        PillText.display(value, decimals: decimals, unit: unit)
     }
 
     private func clamped(_ v: Double) -> Double {
@@ -168,7 +153,7 @@ struct NumberField: View {
                 return .handled
             }
             .onAppear {
-                text = Fmt.number(value, decimals: shownDecimals(for: value))
+                text = PillText.number(value, decimals: decimals)
                 focused = true
             }
             .background(GeometryReader { geo in
@@ -186,7 +171,7 @@ struct NumberField: View {
     }
 
     private func beginEditing() {
-        text = Fmt.number(value, decimals: shownDecimals(for: value))
+        text = PillText.number(value, decimals: decimals)
         isEditing = true
     }
 
@@ -203,7 +188,7 @@ struct NumberField: View {
         let scale = pow(10.0, Double(max(decimals, 3)))
         let next = ((base + delta) * scale).rounded() / scale
         if onCommit(next) {
-            text = Fmt.number(next, decimals: shownDecimals(for: next))
+            text = PillText.number(next, decimals: decimals)
         }
     }
 }
