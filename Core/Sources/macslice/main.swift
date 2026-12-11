@@ -69,13 +69,13 @@ func runPresets(_ args: [String]) {
     }
     if kind == nil || kind == "printer" {
         print("PRINTERS")
-        for p in ProfileLibrary.printers {
+        for p in ProfileLibrary.allPrinters {
             print("  \(pad(p.id, 28)) \(pad(p.name, 34)) \(Int(p.bedWidth))×\(Int(p.bedDepth))×\(Int(p.maxHeight)) mm, \(p.nozzleDiameter) mm nozzle, \(p.flavor.rawValue)")
         }
     }
     if kind == nil || kind == "filament" {
         print("FILAMENTS")
-        for f in ProfileLibrary.filaments {
+        for f in ProfileLibrary.allFilaments {
             print("  \(pad(f.id, 28)) \(pad(f.name, 34)) \(f.type), \(Int(f.nozzleTemp)) °C nozzle / \(Int(f.bedTemp)) °C bed")
         }
     }
@@ -325,6 +325,11 @@ func runJob(_ args: [String], calibrate: Bool) async -> Int32 {
 // MARK: - Entry
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+
+// Printers and filaments saved in the app are available here too, under their `custom-…` ids.
+if let appDefaults = UserDefaults(suiteName: "com.macslice.app") {
+    ProfileLibrary.userPresets = UserPresetStore(defaults: appDefaults).load()
+}
 
 switch arguments.first {
 case nil, "-h"?, "--help"?, "help"?:

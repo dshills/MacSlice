@@ -173,7 +173,6 @@ schemes:
     test:
       config: Debug
       targets:
-        - name: MacSliceAppTests
-          parallelizable: false
+        - MacSliceAppTests
     archive:
       config: Release

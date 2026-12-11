@@ -2,7 +2,8 @@ import Foundation
 import SliceKit
 
 public extension ProfileLibrary {
-    /// The built-in presets as saved settings refer to them (see `SettingsArchive`).
+    /// The presets as saved settings refer to them (see `SettingsArchive`): the built-in ones and the
+    /// custom ones in force.
     static let catalog = PresetCatalog(
         printer: { ProfileLibrary.printer(id: $0) },
         filament: { ProfileLibrary.filament(id: $0) },

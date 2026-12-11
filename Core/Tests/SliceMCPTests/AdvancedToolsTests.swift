@@ -32,6 +32,40 @@ final class AdvancedToolsTests: XCTestCase {
         return url
     }
 
+    // MARK: - Custom presets
+
+    func testCustomPresetsAreListedAndCanBeSelectedByIDOrName() async throws {
+        var presets = UserPresets()
+        var source = try XCTUnwrap(ProfileLibrary.printer(id: "generic-klipper-235"))
+        source.bedWidth = 300
+        let printer = try presets.addPrinter(from: source, named: "Shop Voron")
+        let filament = try presets.addFilament(from: try XCTUnwrap(ProfileLibrary.filament(id: "pla")), named: "Purple PLA")
+        ProfileLibrary.userPresets = presets
+        defer { ProfileLibrary.userPresets = UserPresets() }
+
+        let server = try await makeServer()
+        let list = try await server.tool("list_presets")
+        let printers = try XCTUnwrap(list.json["printers"] as? [[String: Any]])
+        XCTAssertEqual(printers.count, ProfileLibrary.printers.count + 1)
+        let custom = printers.filter { $0["custom"] as? Bool == true }
+        XCTAssertEqual(custom.map { $0["id"] as? String }, [printer.id])
+        let filaments = try XCTUnwrap(list.json["filaments"] as? [[String: Any]])
+        XCTAssertEqual(filaments.filter { $0["custom"] as? Bool == true }.map { $0["id"] as? String }, [filament.id])
+
+        var r = try await server.tool("select_preset", ["kind": "printer", "id": printer.id])
+        XCTAssertFalse(r.isError, r.text)
+        r = try await server.tool("select_preset", ["kind": "filament", "id": "purple pla"])
+        XCTAssertFalse(r.isError, r.text)
+        r = try await server.tool("set_filament_slots", ["filaments": ["pla", filament.id]])
+        XCTAssertFalse(r.isError, r.text)
+
+        let project = try await server.tool("get_project")
+        XCTAssertEqual((project.json["printer"] as? [String: Any])?["id"] as? String, printer.id)
+        let active = try await server.tool("list_presets", ["kind": "printer"])
+        let activeIDs = (active.json["printers"] as? [[String: Any]] ?? []).filter { $0["active"] as? Bool == true }.map { $0["id"] as? String }
+        XCTAssertEqual(activeIDs, [printer.id])
+    }
+
     // MARK: - set_object_properties
 
     func testObjectSummariesCarryRoleSlotAndOverrides() async throws {

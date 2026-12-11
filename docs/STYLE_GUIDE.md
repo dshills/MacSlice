@@ -116,6 +116,12 @@ Label left in `rowFont`, info button, control flush right. Minimum height 22 pt,
 
 A full-width pop-up for a choice that owns its own row (printer, filament, process): the current choice in `rowFont` on `window` with a hairline stroke, radius 6, 22 pt tall, a small up-down chevron at the trailing edge. Menus stacked in a column are always the same width, whatever their text. The options are an ordinary `Picker` inside it, so the current one is ticked. Small right-aligned choices inside a setting row stay system pop-up buttons.
 
+Commands that act on the choice itself go under the options, after a divider (`commands:`): the printer and filament menus end with *Save as New…* and, for a custom preset, *Save Changes to “name”*, *Rename “name”…* and *Delete “name”…*. A command that needs more from the user ends in an ellipsis. Custom presets are listed first, in a section called Custom.
+
+### Sheets (`PresetSheets.swift`, `SendToPrinterSheet.swift`)
+
+A sheet is system chrome, not ledger: `.headline` title, a `.callout` line in secondary saying what will happen, system text fields and buttons, 20 pt padding, a fixed width (380–440 pt), Cancel on ⎋ and the action on ↩ at the trailing edge. When the action cannot run, it is disabled and the reason is shown in `removed` under the field; the line is always present so the sheet does not change height.
+
 ### `LedgerValueRow`
 
 Read-only label–value line: label in `secondary`, value in mono `ink` or a tint.
@@ -240,6 +246,7 @@ The app tests (`App/Tests/LedgerViewTests.swift`) hold the ledger to these: they
 | `App/Sources/Views/LedgerLogic.swift` | What the ledger decides, apart from how it is drawn: health card status, list selection, which settings a tab lists, pill text |
 | `App/Sources/Views/PlateLedger.swift` | Plate Ledger, transform values |
 | `App/Sources/Views/SettingsLedger.swift`, `SettingRow.swift` | Profile pickers, settings sections and rows |
+| `App/Sources/Views/PresetSheets.swift` | The name sheet for saving and renaming a custom preset |
 | `App/Sources/Views/PreviewOverlays.swift` | Toolpath Ledger, print summary, layer slider, transport bar |
 | `App/Sources/Views/ViewportContainer.swift` | Viewport caption, docks, banners, tool panels |
 | `App/Sources/Utilities.swift` | `MathExpression`, the sums a pill accepts |

@@ -150,6 +150,8 @@ struct SettingsLedger: View {
 struct ProfileSection: View {
     @EnvironmentObject private var state: AppState
     @AppStorage("ui.profileCollapsed") private var isCollapsed = false
+    @State private var naming: PresetNaming?
+    @State private var deleting: PresetDeletion?
 
     var body: some View {
         let settings = state.project.settings
@@ -171,6 +173,57 @@ struct ProfileSection: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .controlSize(.small)
+        .sheet(item: $naming) { naming in
+            PresetNameSheet(naming: naming, problem: { problem(with: $0, for: naming) }, onCommit: { commit($0, for: naming) })
+        }
+        .alert("Delete “\(deleting?.name ?? "")”?",
+               isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+               presenting: deleting) { deletion in
+            Button("Delete", role: .destructive) { state.deletePreset(deletion.kind, id: deletion.presetID) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The preset is removed from the menu. A plate or project that uses it keeps its values.")
+        }
+    }
+
+    private func problem(with name: String, for naming: PresetNaming) -> String? {
+        switch naming.purpose {
+        case .saveNew: return state.presetNameProblem(name, kind: naming.kind)
+        case .rename(let id): return state.presetNameProblem(name, kind: naming.kind, renaming: id)
+        }
+    }
+
+    private func commit(_ name: String, for naming: PresetNaming) {
+        switch (naming.purpose, naming.kind) {
+        case (.saveNew, .printer): state.savePrinterAsPreset(named: name)
+        case (.saveNew(let slot), .filament): state.saveFilamentAsPreset(named: name, slot: slot)
+        case (.rename(let id), _): state.renamePreset(naming.kind, id: id, to: name)
+        }
+    }
+
+    /// The commands under a preset menu's list: save the profile as a new preset and, for a custom
+    /// preset, save changes to it, rename it or delete it.
+    @ViewBuilder
+    private func presetCommands(kind: AppState.PresetKind, slot: Int, presetID: String, name: String,
+                                isCustom: Bool, differs: Bool) -> some View {
+        Divider()
+        Button("Save as New \(kind.title)…") {
+            naming = PresetNaming(kind: kind, purpose: .saveNew(slot: slot),
+                                  initialName: state.suggestedPresetName(kind: kind, slot: slot))
+        }
+        if isCustom {
+            if differs {
+                Button("Save Changes to “\(name)”") {
+                    if kind == .printer { state.updatePrinterPreset() } else { state.updateFilamentPreset(slot: slot) }
+                }
+            }
+            Button("Rename “\(name)”…") {
+                naming = PresetNaming(kind: kind, purpose: .rename(presetID: presetID), initialName: name)
+            }
+            Button("Delete “\(name)”…", role: .destructive) {
+                deleting = PresetDeletion(kind: kind, presetID: presetID, name: name)
+            }
+        }
     }
 
     @ViewBuilder
@@ -183,6 +236,13 @@ struct ProfileSection: View {
                         if ProfileLibrary.printer(id: settings.printer.id) == nil {
                             Text(settings.printer.name).tag(settings.printer.id)
                         }
+                        if !state.userPresets.printers.isEmpty {
+                            Section(UserPresets.vendor) {
+                                ForEach(state.userPresets.printers) { printer in
+                                    Text(printer.name).tag(printer.id)
+                                }
+                            }
+                        }
                         ForEach(vendors, id: \.self) { vendor in
                             Section(vendor) {
                                 ForEach(ProfileLibrary.printers.filter { $0.vendor == vendor }) { printer in
@@ -191,6 +251,9 @@ struct ProfileSection: View {
                             }
                         }
                     }
+                } commands: {
+                    presetCommands(kind: .printer, slot: 0, presetID: settings.printer.id, name: settings.printer.name,
+                                   isCustom: state.isPrinterCustom, differs: state.printerDiffersFromItsPreset)
                 }
             }
             let slots = settings.filamentSlots
@@ -267,15 +330,22 @@ struct ProfileSection: View {
                     if ProfileLibrary.filament(id: filament.id) == nil {
                         Text(filament.name).tag(filament.id)
                     }
-                    ForEach(ProfileLibrary.filaments) { preset in
-                        Label {
-                            Text(preset.name)
-                        } icon: {
-                            Image(nsImage: swatchImage(hex: preset.colorHex))
+                    if !state.userPresets.filaments.isEmpty {
+                        Section(UserPresets.vendor) {
+                            ForEach(state.userPresets.filaments) { preset in
+                                filamentLabel(preset).tag(preset.id)
+                            }
                         }
-                        .tag(preset.id)
+                    }
+                    Section {
+                        ForEach(ProfileLibrary.filaments) { preset in
+                            filamentLabel(preset).tag(preset.id)
+                        }
                     }
                 }
+            } commands: {
+                presetCommands(kind: .filament, slot: slot, presetID: filament.id, name: filament.name,
+                               isCustom: state.isFilamentCustom(slot: slot), differs: state.filamentDiffersFromItsPreset(slot: slot))
             }
 
             if modified {
@@ -302,6 +372,14 @@ struct ProfileSection: View {
             }
         }
         .help(numbered ? "Filament \(slot + 1)" : "Filament")
+    }
+
+    private func filamentLabel(_ preset: FilamentProfile) -> some View {
+        Label {
+            Text(preset.name)
+        } icon: {
+            Image(nsImage: swatchImage(hex: preset.colorHex))
+        }
     }
 
     private var processBinding: Binding<String> {
@@ -335,10 +413,13 @@ struct ProfileSection: View {
 
 /// Full-width pop-up for the ledger: the current choice in a quiet field, the options in a menu.
 /// Every menu in a column is the same width, whatever its text.
-struct LedgerMenu<Options: View>: View {
+struct LedgerMenu<Options: View, Commands: View>: View {
     let title: String
     let value: String
+    /// The choices: a `Picker`, shown inline so the current one is ticked.
     @ViewBuilder var options: () -> Options
+    /// Menu commands listed under the choices.
+    @ViewBuilder var commands: () -> Commands
     @State private var isHovering = false
 
     var body: some View {
@@ -347,6 +428,7 @@ struct LedgerMenu<Options: View>: View {
             options()
                 .pickerStyle(.inline)
                 .labelsHidden()
+            commands()
         } label: {
             HStack(spacing: 6) {
                 Text(value)
@@ -376,6 +458,12 @@ struct LedgerMenu<Options: View>: View {
         .onHover { isHovering = $0 }
         .accessibilityLabel(title)
         .accessibilityValue(value)
+    }
+}
+
+extension LedgerMenu where Commands == EmptyView {
+    init(title: String, value: String, @ViewBuilder options: @escaping () -> Options) {
+        self.init(title: title, value: value, options: options, commands: { EmptyView() })
     }
 }
 

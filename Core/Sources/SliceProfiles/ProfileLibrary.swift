@@ -12,12 +12,14 @@ public enum ProfileLibrary {
         PrintSettings(printer: printers[0], filament: filaments[0], process: processes[0])
     }
 
+    /// A printer preset by id: a built-in one, or one the user saved (`userPresets`).
     public static func printer(id: String) -> PrinterProfile? {
-        printers.first { $0.id == id }
+        printers.first { $0.id == id } ?? userPresets.printers.first { $0.id == id }
     }
 
+    /// A filament preset by id: a built-in one, or one the user saved (`userPresets`).
     public static func filament(id: String) -> FilamentProfile? {
-        filaments.first { $0.id == id }
+        filaments.first { $0.id == id } ?? userPresets.filaments.first { $0.id == id }
     }
 
     public static func process(id: String) -> ProcessProfile? {

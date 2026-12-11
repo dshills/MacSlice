@@ -286,10 +286,11 @@ extension ToolCatalog {
                 guard refs.count <= 16 else { throw ToolError("At most 16 filament slots are supported.") }
                 var presets: [FilamentProfile] = []
                 for ref in refs {
-                    guard let f = ProfileLibrary.filaments.first(where: { $0.id == ref })
-                        ?? ProfileLibrary.filaments.first(where: { $0.id.caseInsensitiveCompare(ref) == .orderedSame })
-                        ?? ProfileLibrary.filaments.first(where: { $0.name.caseInsensitiveCompare(ref) == .orderedSame }) else {
-                        throw ToolError("No filament preset '\(ref)'. Available ids: \(ProfileLibrary.filaments.map(\.id).joined(separator: ", ")).")
+                    let library = ProfileLibrary.allFilaments
+                    guard let f = library.first(where: { $0.id == ref })
+                        ?? library.first(where: { $0.id.caseInsensitiveCompare(ref) == .orderedSame })
+                        ?? library.first(where: { $0.name.caseInsensitiveCompare(ref) == .orderedSame }) else {
+                        throw ToolError("No filament preset '\(ref)'. Available ids: \(library.map(\.id).joined(separator: ", ")).")
                     }
                     presets.append(f)
                 }

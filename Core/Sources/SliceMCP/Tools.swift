@@ -58,7 +58,7 @@ enum ToolCatalog {
         let kinds = ["printer", "filament", "process"]
         return [
             MCPTool("list_presets", title: "List presets",
-                    description: "Lists the built-in presets. kind=printer lists machines (bed size, nozzle, firmware flavor), kind=filament lists materials (temperatures, flow limit), kind=process lists print-quality presets (layer height, walls, infill). Omit kind to list all three. The active preset of each kind is marked with active=true; filaments also carry slots, the 1-based filament slots that hold them, and the loaded slots are returned under filament_slots.",
+                    description: "Lists the presets: the built-in ones and any the user saved in the app (custom=true). kind=printer lists machines (bed size, nozzle, firmware flavor), kind=filament lists materials (temperatures, flow limit), kind=process lists print-quality presets (layer height, walls, infill). Omit kind to list all three. The active preset of each kind is marked with active=true; filaments also carry slots, the 1-based filament slots that hold them, and the loaded slots are returned under filament_slots.",
                     schema: Schema.object(["kind": Schema.string("Which preset family to list. Omit for all.", enum: kinds)]),
                     readOnly: true) { server, args in
                 let kind = args.string("kind")
@@ -68,15 +68,18 @@ enum ToolCatalog {
                 let s = await server.host.model().settings
                 var out: [String: Any] = [:]
                 if kind == nil || kind == "printer" {
-                    out["printers"] = ProfileLibrary.printers.map { p -> [String: Any] in
-                        var d = Describe.printer(p); d["active"] = p.id == s.printer.id; return d
+                    out["printers"] = ProfileLibrary.allPrinters.map { p -> [String: Any] in
+                        var d = Describe.printer(p); d["active"] = p.id == s.printer.id
+                        if ProfileLibrary.isCustomPrinter(id: p.id) { d["custom"] = true }
+                        return d
                     }
                 }
                 if kind == nil || kind == "filament" {
                     let loaded = s.filamentSlots
-                    out["filaments"] = ProfileLibrary.filaments.map { f -> [String: Any] in
+                    out["filaments"] = ProfileLibrary.allFilaments.map { f -> [String: Any] in
                         var d = Describe.filament(f)
                         d["active"] = f.id == s.filament.id
+                        if ProfileLibrary.isCustomFilament(id: f.id) { d["custom"] = true }
                         let slots = loaded.indices.filter { loaded[$0].id == f.id }.map { $0 + 1 }
                         if !slots.isEmpty { d["slots"] = slots }
                         return d
@@ -94,7 +97,7 @@ enum ToolCatalog {
             },
 
             MCPTool("select_preset", title: "Select preset",
-                    description: "Makes a built-in preset active, replacing ALL settings of that kind (printer, filament or process) with the preset's values — any manual tweaks of that kind are lost. Use list_presets to find ids. For kind=filament, slot picks the 1-based filament slot to load (default 1, the main filament; the next free number adds a slot). Invalidates the current slice.",
+                    description: "Makes a preset active (built-in or custom), replacing ALL settings of that kind (printer, filament or process) with the preset's values — any manual tweaks of that kind are lost. Use list_presets to find ids. For kind=filament, slot picks the 1-based filament slot to load (default 1, the main filament; the next free number adds a slot). Invalidates the current slice.",
                     schema: Schema.object([
                         "kind": Schema.string("Preset family.", enum: kinds),
                         "id": Schema.string("Preset id from list_presets (the preset name is also accepted)."),
@@ -117,7 +120,7 @@ enum ToolCatalog {
                 let box: JSONBox
                 switch kind {
                 case "printer":
-                    let p = try pick(ProfileLibrary.printers, id: \.id, name: \.name)
+                    let p = try pick(ProfileLibrary.allPrinters, id: \.id, name: \.name)
                     box = try await server.host.update { model in
                         model.settings.printer = p
                         let outside = model.objects.filter { !model.isWithinBuildVolume($0) }.map(\.name)
@@ -136,7 +139,7 @@ enum ToolCatalog {
                         return JSONBox(out)
                     }
                 case "filament":
-                    let f = try pick(ProfileLibrary.filaments, id: \.id, name: \.name)
+                    let f = try pick(ProfileLibrary.allFilaments, id: \.id, name: \.name)
                     box = try await server.host.update { model in
                         let count = model.settings.filamentSlots.count
                         guard slot <= count + 1 else {

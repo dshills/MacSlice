@@ -28,8 +28,8 @@ final class AppStateTests: AppTestCase {
         let state = makeState()
         state.showAdvancedSettings = true
         XCTAssertTrue(defaults.bool(forKey: "ui.showAdvancedSettings"))
-        let own = UserDefaults.standard.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "") ?? [:]
-        XCTAssertNil(own["ui.showAdvancedSettings"], "a test state must not write to the process's own preferences")
+        XCTAssertNil(UserDefaults.standard.object(forKey: "ui.showAdvancedSettings"),
+                     "a test state must not touch the process's own preferences, not even to register a default")
         XCTAssertTrue(AppState(defaults: defaults).showAdvancedSettings)
     }
 

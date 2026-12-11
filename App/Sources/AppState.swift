@@ -81,6 +81,17 @@ final class AppState: ObservableObject {
 
     @Published var alert: AlertInfo?
 
+    // MARK: Custom presets (logic in AppState+Presets.swift)
+
+    /// Printers and filaments the user saved. Setting it updates the preset library and saves it.
+    @Published var userPresets: UserPresets {
+        didSet {
+            guard userPresets != oldValue else { return }
+            ProfileLibrary.userPresets = userPresets
+            UserPresetStore(defaults: defaults).save(userPresets)
+        }
+    }
+
     // MARK: Network printing (logic in AppState+Network.swift)
 
     @Published var printHost: PrintHostConfig {
@@ -174,6 +185,10 @@ final class AppState: ObservableObject {
             Keys.showOverhangs: false,
             Keys.showAdvanced: false,
         ])
+        // The custom presets come first: the saved settings may be based on one.
+        let savedPresets = UserPresetStore(defaults: defaults).load()
+        ProfileLibrary.userPresets = savedPresets
+        userPresets = savedPresets
         // Saved as the presets in use plus what was changed in them, so a built-in preset that a
         // new version corrects is picked up here and the user's own changes are kept.
         var settings = SettingsStore(defaults: defaults).load()

@@ -1,39 +1,28 @@
 import AppKit
 import SliceIO
 import SliceKit
+import SliceProfiles
 import SwiftUI
 import XCTest
 
-/// Base class for tests that need the app's state. Every test starts on an empty preferences domain,
-/// emptied again afterwards, so nothing here reads or changes what the real app has saved.
+/// Base class for tests that need the app's state. Every test gets preferences of its own that live
+/// only in memory (`MemoryDefaults`), so nothing here reads or changes what the real app has saved and
+/// nothing is left on disk.
 @MainActor
 class AppTestCase: XCTestCase {
-    /// Never the app's own domain (`com.macslice.app`). One name for every test, so the scheme runs
-    /// these tests one at a time (`parallelizable: false` in project.yml).
-    private static let suiteName = "com.macslice.app.tests"
     private(set) var defaults: UserDefaults!
 
     override func setUp() async throws {
         try await super.setUp()
-        defaults = try XCTUnwrap(UserDefaults(suiteName: Self.suiteName))
-        defaults.removePersistentDomain(forName: Self.suiteName)
+        defaults = MemoryDefaults()
+        ProfileLibrary.userPresets = UserPresets()
     }
 
     override func tearDown() async throws {
-        defaults.removePersistentDomain(forName: Self.suiteName)
         defaults = nil
+        // Custom presets are looked up through a library the whole process shares.
+        ProfileLibrary.userPresets = UserPresets()
         try await super.tearDown()
-    }
-
-    /// Emptying a domain leaves an empty file in ~/Library/Preferences; once the class is done, let
-    /// the preferences daemon finish writing it and then remove it.
-    override class func tearDown() {
-        CFPreferencesAppSynchronize(suiteName as CFString)
-        Thread.sleep(forTimeInterval: 0.3)
-        let file = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Preferences/\(suiteName).plist")
-        try? FileManager.default.removeItem(at: file)
-        super.tearDown()
     }
 
     /// A fresh app state on the built-in default profiles. Slicing after every change is off unless a
